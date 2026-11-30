@@ -308,6 +308,33 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Employee signals tracking started (e.g. after punch-in). Validated via JWT.
+  socket.on('tracking:start', () => {
+    if (role === 'Employee') {
+      socket.join(`tracking-employee-${room}`);
+      // Confirm tracking start back to the client so it can update its UI state
+      socket.emit('tracking:start', {
+        employeeId: room,
+        timestamp: new Date(),
+        trackingStatus: 'Active'
+      });
+      console.log(`Employee ${room} started tracking`);
+    }
+  });
+
+  // Employee signals tracking stopped (e.g. after punch-out). Validated via JWT.
+  socket.on('tracking:stop', () => {
+    if (role === 'Employee') {
+      socket.leave(`tracking-employee-${room}`);
+      socket.emit('tracking:stop', {
+        employeeId: room,
+        timestamp: new Date(),
+        trackingStatus: 'Inactive'
+      });
+      console.log(`Employee ${room} stopped tracking`);
+    }
+  });
+
   socket.on('disconnect', () => {
     removeSocket(room, socket.id);
   });

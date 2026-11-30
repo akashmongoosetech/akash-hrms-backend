@@ -48,6 +48,7 @@ const userSchema = new mongoose.Schema({
   resume: String,
   role: { type: String, enum: ['Employee', 'Admin', 'SuperAdmin', 'HR', 'Manager'], default: 'Employee' },
   status: { type: String, enum: ['Active', 'Inactive', 'Deleted'], default: 'Active' },
+  trackingEnabled: { type: Boolean, default: false },
   department: { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
   leaveBalance: {
     vacation: { type: Number, default: 20 },

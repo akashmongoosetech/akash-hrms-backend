@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   updateLocation,
+  stopTracking,
   getLiveLocations,
   getLocationHistory,
   getCurrentLocation,
@@ -14,6 +15,7 @@ const authorizeRoles = require('../middleware/authorize');
 
 // Employee routes - require authentication
 router.post('/update', authenticate, updateLocation);
+router.post('/stop', authenticate, stopTracking);
 router.get('/my-location', authenticate, getMyLocation);
 
 // Admin routes - require authentication and admin or superadmin role

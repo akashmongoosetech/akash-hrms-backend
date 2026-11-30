@@ -1,9 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
+const axios = require('axios');
 const Attendance = require('../models/Attendance');
 const PunchTime = require('../models/PunchTime');
 const User = require('../models/User');
+const Location = require('../models/Location');
 const attendanceUpload = require('../middleware/attendanceUpload');
 
 const ACCURACY_THRESHOLD = Number(
@@ -322,6 +324,36 @@ const punchIn = async (req, res, next) => {
       },
     });
 
+    // Start employee tracking on punch-in
+    try {
+      await User.findByIdAndUpdate(employeeId, { trackingEnabled: true });
+
+      // Save punch-in location to Location collection for tracking
+      const punchLocation = serialized.punchIn.location;
+      if (punchLocation && punchLocation.latitude != null && punchLocation.longitude != null) {
+        await Location.updateLatestLocation(employeeId, {
+          latitude: punchLocation.latitude,
+          longitude: punchLocation.longitude,
+          accuracy: punchLocation.accuracy || 0,
+          address: punchLocation.address || '',
+          timestamp: punchLocation.capturedAt || serialized.punchInTime,
+          trackingStatus: 'Active'
+        });
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to('tracking-admins').emit('tracking:start', {
+          employeeId,
+          employee: serialized.employee,
+          timestamp: serialized.punchInTime,
+          trackingStatus: 'Active'
+        });
+      }
+    } catch (trackErr) {
+      console.error('Tracking start integration error:', trackErr.message);
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Punched in successfully.',
@@ -408,6 +440,39 @@ const punchOut = async (req, res, next) => {
           : null,
       },
     });
+
+    // Save punch-out location to Location collection for tracking
+    try {
+      const punchOutLocation = serialized.punchOut.location;
+      if (punchOutLocation && punchOutLocation.latitude != null && punchOutLocation.longitude != null) {
+        await Location.updateLatestLocation(employeeId, {
+          latitude: punchOutLocation.latitude,
+          longitude: punchOutLocation.longitude,
+          accuracy: punchOutLocation.accuracy || 0,
+          address: punchOutLocation.address || '',
+          timestamp: punchOutLocation.capturedAt || serialized.punchOutTime,
+          trackingStatus: 'Inactive'
+        });
+      }
+    } catch (locErr) {
+      console.error('Punch-out location save error:', locErr.message);
+    }
+
+    // Stop employee tracking on punch-out
+    try {
+      await User.findByIdAndUpdate(employeeId, { trackingEnabled: false });
+      const io = req.app.get('io');
+      if (io) {
+        io.to('tracking-admins').emit('tracking:stop', {
+          employeeId,
+          employee: serialized.employee,
+          timestamp: serialized.punchOutTime,
+          trackingStatus: 'Inactive'
+        });
+      }
+    } catch (trackErr) {
+      console.error('Tracking stop integration error:', trackErr.message);
+    }
 
     return res.json({
       success: true,
@@ -619,7 +684,26 @@ const getSelfie = async (req, res, next) => {
     if (!ref) throw new HttpError(404, 'Selfie not found for this record.');
 
     if (/^https?:\/\//i.test(ref)) {
-      return res.redirect(ref);
+      // Proxy remote (Cloudinary) storage server-side so the raw storage URL is
+      // never leaked to the browser and this endpoint remains the single
+      // authorised gateway for the image (owner or privileged reviewer only).
+      try {
+        const { data: stream, headers } = await axios.get(ref, {
+          responseType: 'stream',
+          timeout: 20000,
+        });
+        if (headers['content-type']) {
+          res.set('Content-Type', headers['content-type']);
+        }
+        res.set('Cache-Control', 'private, max-age=300');
+        stream.pipe(res);
+        stream.on('error', (err) => {
+          if (!res.headersSent) next(err);
+        });
+      } catch {
+        return next(new HttpError(404, 'Selfie is no longer available.'));
+      }
+      return;
     }
 
     const safeName = path.basename(ref);
