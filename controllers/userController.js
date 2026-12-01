@@ -571,8 +571,8 @@ const deleteUser = async (req, res) => {
     });
     await deletedEmployee.save();
 
-    // Update user status to Deleted
-    await User.findByIdAndUpdate(id, { status: 'Deleted' });
+    // Actually delete the user from the database
+    await User.findByIdAndDelete(id);
 
     // Emit logout event to the deleted user on all devices
     const io = req.app.get('io');
