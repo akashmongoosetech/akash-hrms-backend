@@ -31,16 +31,18 @@ router.post('/react/:messageId', authenticate, authorizeRoles('Employee'), chatC
 // Search users for starting new chats - Employee and above
 router.get('/search-users', authenticate, authorizeRoles('Employee'), chatController.searchUsers);
 
+// Call history - Employee and above
+router.get('/calls', authenticate, authorizeRoles('Employee'), chatController.getCallHistory);
+
 // Delete message for me - Employee and above
 router.delete('/delete-for-me/:messageId', authenticate, authorizeRoles('Employee'), chatController.deleteForMe);
 
 // Delete message for everyone - Employee and above
 router.delete('/delete-for-everyone/:messageId', authenticate, authorizeRoles('Employee'), chatController.deleteForEveryone);
 
-// Authoritative unread chat counters - Employee and above
-router.get('/unread-count', authenticate, authorizeRoles('Employee'), chatController.getUnreadChatCount);
-
-// Resolve a single chat participant (notification deep-link fallback)
-router.get('/user/:userId', authenticate, authorizeRoles('Employee'), chatController.getChatUser);
+// WebRTC ICE configuration (STUN/TURN with short-lived credentials) -
+// Employee and above. Nothing secret about the STUN list; TURN credentials are
+// minted per request and expire, so they are never shipped in the bundle.
+router.get('/ice-servers', authenticate, authorizeRoles('Employee'), chatController.getIceServers);
 
 module.exports = router;

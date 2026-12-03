@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const Message = require('../models/Message');
+const Call = require('../models/Call');
 const User = require('../models/User');
 const {
   handleChatNotification,
@@ -173,7 +175,7 @@ const getMessages = async (req, res) => {
         { sender: currentUserId, receiver: userId, isDeletedForEveryone: true },
         { sender: userId, receiver: currentUserId, isDeletedForEveryone: true }
       ]
-    }).populate('sender', 'firstName lastName photo').populate(REACTION_POPULATE).sort({ createdAt: 1 });
+    }).populate('sender', 'firstName lastName photo').populate(REACTION_POPULATE).sort({ createdAt: 1, _id: 1 });
 
     // Modify messages that are deleted for everyone to show placeholder content
     const modifiedMessages = messages.map(msg => {
@@ -194,21 +196,45 @@ const getMessages = async (req, res) => {
   }
 };
 
-// Get list of users the current user has chatted with
+// Get list of users the current user has chatted with.
+//
+// Implemented as an aggregation instead of loading every message the user has
+// ever sent into memory: the DB returns one row per conversation partner with
+// the latest message already picked, which stays fast as history grows.
 const getChatUsers = async (req, res) => {
   try {
-    const currentUserId = req.user._id;
+    const currentUserId = new mongoose.Types.ObjectId(String(req.user._id));
 
-    const [messages, unreadBySender] = await Promise.all([
-      Message.find({
-        $or: [
-          { sender: currentUserId },
-          { receiver: currentUserId }
-        ]
-      })
-        .populate('sender', 'firstName lastName email photo role')
-        .populate('receiver', 'firstName lastName email photo role')
-        .sort({ createdAt: -1 }),
+    const [latestByPartner, unreadBySender] = await Promise.all([
+      Message.aggregate([
+        {
+          $match: {
+            $or: [{ sender: currentUserId }, { receiver: currentUserId }],
+          },
+        },
+        { $sort: { createdAt: -1, _id: -1 } },
+        {
+          $group: {
+            _id: {
+              $cond: [
+                { $eq: ['$sender', currentUserId] },
+                '$receiver',
+                '$sender',
+              ],
+            },
+            lastMessage: { $first: '$message' },
+            lastMessageTime: { $first: '$createdAt' },
+            lastMessageType: {
+              // $ifNull so a MISSING file field (most messages) also yields
+              // 'text' — `$ne: [null]` alone is true for absent fields.
+              $first: {
+                $cond: [{ $ifNull: ['$file', false] }, 'file', 'text'],
+              },
+            },
+          },
+        },
+        { $sort: { lastMessageTime: -1 } },
+      ]),
       Message.aggregate([
         { $match: { receiver: currentUserId, read: false } },
         { $group: { _id: '$sender', count: { $sum: 1 } } },
@@ -219,32 +245,37 @@ const getChatUsers = async (req, res) => {
       unreadBySender.map((row) => [String(row._id), row.count])
     );
 
-    const chatUsers = new Map();
+    const partnerIds = latestByPartner.map((row) => row._id);
+    const users = partnerIds.length
+      ? await User.find({
+          _id: { $in: partnerIds },
+          status: { $ne: 'Deleted' },
+        }).select('firstName lastName email photo role')
+      : [];
+    const userById = new Map(users.map((user) => [String(user._id), user]));
 
-    messages.forEach(msg => {
-      if (!msg.sender || !msg.receiver) return;
-      const otherUser = msg.sender._id.toString() === currentUserId.toString() ? msg.receiver : msg.sender;
-      if (!otherUser) return;
-      const otherUserId = otherUser._id.toString();
-      if (!chatUsers.has(otherUserId)) {
-        chatUsers.set(otherUserId, {
-          _id: otherUserId,
+    const chatUsers = latestByPartner
+      .map((row) => {
+        const otherUser = userById.get(String(row._id));
+        if (!otherUser) return null;
+        return {
+          _id: String(otherUser._id),
           firstName: otherUser.firstName,
           lastName: otherUser.lastName,
           email: otherUser.email,
           photo: otherUser.photo,
           role: otherUser.role,
-          lastMessage: msg.message,
-          lastMessageTime: msg.createdAt,
-          unreadCount: unreadMap.get(otherUserId) || 0,
-        });
-      }
-    });
+          lastMessage: row.lastMessage,
+          lastMessageTime: row.lastMessageTime,
+          lastMessageType: row.lastMessageType,
+          unreadCount: unreadMap.get(String(otherUser._id)) || 0,
+        };
+      })
+      .filter(Boolean);
 
-    const users = Array.from(chatUsers.values());
-    const totalUnread = users.reduce((sum, user) => sum + (user.unreadCount || 0), 0);
+    const totalUnread = chatUsers.reduce((sum, user) => sum + (user.unreadCount || 0), 0);
 
-    res.json({ chatUsers: users, totalUnread });
+    res.json({ chatUsers, totalUnread });
   } catch (error) {
     console.error('Error fetching chat users:', error);
     res.status(500).json({ message: 'Server error' });
@@ -558,6 +589,246 @@ const searchUsers = async (req, res) => {
   }
 };
 
+// Paginated call history for the authenticated user (incoming + outgoing).
+const getCallHistory = async (req, res) => {
+  try {
+    const currentUserId = req.user._id;
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const skip = (page - 1) * limit;
+    const { type, status } = req.query;
+
+    const match = {
+      $or: [{ callerId: currentUserId }, { receiverId: currentUserId }],
+    };
+    if (type === 'voice' || type === 'video') match.callType = type;
+    if (status) match.callStatus = status;
+
+    const [calls, total] = await Promise.all([
+      Call.find(match)
+        .populate('callerId', 'firstName lastName photo role')
+        .populate('receiverId', 'firstName lastName photo role')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Call.countDocuments(match),
+    ]);
+
+    res.json({
+      calls,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    });
+  } catch (error) {
+    console.error('Error fetching call history:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// WebRTC ICE configuration.
+//
+// The frontend asks for this before every call so STUN/TURN settings (and any
+// short-lived TURN credentials) always come from the server environment and
+// never end up compiled into the JS bundle.
+//
+// Supported configuration (all optional):
+//
+//   STUN_SERVER_URL        Comma-separated stun: URIs.
+//                          Default: stun:stun.l.google.com:19302
+//   TURN_SERVER_URL        Comma-separated turn:/turns: URIs. A bare turn:host
+//                          is expanded to UDP + TCP transports automatically;
+//                          TLS entries (turns:) are passed through as-is.
+//   TURN_STATIC_AUTH_SECRET  coturn-style REST secret. When set, per-request
+//                          HMAC credentials are generated (username encodes
+//                          the expiry, credential = HMAC-SHA1(secret, username))
+//                          so nothing long-lived is handed to the browser.
+//   TURN_USERNAME / TURN_CREDENTIAL
+//                          Static credentials fallback (simplest setups).
+//   TURN_CREDENTIALS_URL / TURN_CREDENTIALS_API_KEY
+//                          Fetch credentials from a provider endpoint
+//                          (e.g. Xirsys/Twilio style). Response may be
+//                          {username, credential} or {credential:{username,
+//                          credential}}. Results are cached briefly.
+//   TURN_CREDENTIAL_TTL_SECONDS  Validity for generated/fetched credentials
+//                          (default 3600, max 86400).
+// ---------------------------------------------------------------------------
+
+const DEFAULT_STUN_URLS = ['stun:stun.l.google.com:19302'];
+const TURN_CREDENTIAL_TTL_SECONDS = Math.min(
+  Math.max(parseInt(process.env.TURN_CREDENTIAL_TTL_SECONDS, 10) || 3600, 60),
+  24 * 3600,
+);
+
+const splitUrls = (value) =>
+  String(value || '')
+    .split(',')
+    .map((url) => url.trim())
+    .filter(Boolean);
+
+/**
+ * Expand a TURN url list: entries without an explicit transport get UDP and
+ * TCP variants (browsers pick whichever path works), turns: entries pass
+ * through untouched.
+ */
+const expandTurnUrls = (urls) => {
+  const expanded = [];
+  for (const url of urls) {
+    if (url.startsWith('turns:') || url.includes('?transport=')) {
+      expanded.push(url);
+      continue;
+    }
+    expanded.push(`${url}?transport=udp`, `${url}?transport=tcp`);
+  }
+  return [...new Set(expanded)];
+};
+
+const buildStunServers = () => {
+  const urls = splitUrls(process.env.STUN_SERVER_URL);
+  const stunUrls = (urls.length ? urls : DEFAULT_STUN_URLS).filter(
+    (url) => url.startsWith('stun:') || url.startsWith('stuns:'),
+  );
+  return stunUrls.length ? [{ urls: stunUrls }] : [];
+};
+
+const buildStaticTurnServer = () => {
+  const turnUrls = expandTurnUrls(
+    splitUrls(process.env.TURN_SERVER_URL).filter(
+      (url) => url.startsWith('turn:') || url.startsWith('turns:'),
+    ),
+  );
+  if (!turnUrls.length) return null;
+
+  const username = process.env.TURN_USERNAME;
+  const credential = process.env.TURN_CREDENTIAL || process.env.TURN_PASSWORD;
+  if (!username || !credential) return null;
+
+  return { urls: turnUrls, username, credential };
+};
+
+/**
+ * coturn REST API credentials: username = "<expiry-unix>:<userId>",
+ * credential = base64(HMAC-SHA1(secret, username)). The expiry is embedded in
+ * the username, so a leaked credential stops working on its own.
+ */
+const buildHmacTurnServer = (userId) => {
+  const secret = process.env.TURN_STATIC_AUTH_SECRET;
+  const turnUrls = expandTurnUrls(
+    splitUrls(process.env.TURN_SERVER_URL).filter(
+      (url) => url.startsWith('turn:') || url.startsWith('turns:'),
+    ),
+  );
+  if (!secret || !turnUrls.length) return null;
+
+  const expiry = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECONDS;
+  const username = `${expiry}:${userId || 'anonymous'}`;
+  const hmac = crypto.createHmac('sha1', secret).update(username).digest('base64');
+  return { urls: turnUrls, username, credential: hmac };
+};
+
+// Short cache so a burst of simultaneous call setups does not hammer the
+// credential provider. Keyed by nothing provider-specific on purpose: the
+// credentials are generic for this deployment.
+let turnCredentialsCache = { at: 0, server: null };
+const TURN_CREDENTIALS_CACHE_MS = 30 * 1000;
+
+const fetchTurnCredentialsFromProvider = async () => {
+  const url = process.env.TURN_CREDENTIALS_URL;
+  if (!url) return null;
+
+  const now = Date.now();
+  if (turnCredentialsCache.server && now - turnCredentialsCache.at < TURN_CREDENTIALS_CACHE_MS) {
+    return turnCredentialsCache.server;
+  }
+
+  const headers = { Accept: 'application/json' };
+  if (process.env.TURN_CREDENTIALS_API_KEY) {
+    headers.Authorization = `Bearer ${process.env.TURN_CREDENTIALS_API_KEY}`;
+  }
+
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+  if (!response.ok) {
+    throw new Error(`TURN credential provider responded with ${response.status}`);
+  }
+
+  const data = await response.json();
+  // Accept both flat {username, credential} and nested {credential:{...}} shapes.
+  const creds = data?.credential?.username ? data.credential : data;
+  if (!creds?.username || !creds?.credential) {
+    throw new Error('TURN credential provider returned no credentials');
+  }
+
+  const turnUrls = expandTurnUrls(
+    splitUrls(process.env.TURN_SERVER_URL).filter(
+      (url) => url.startsWith('turn:') || url.startsWith('turns:'),
+    ),
+  );
+  const server = {
+    urls: Array.isArray(creds.urls) && creds.urls.length ? creds.urls : turnUrls,
+    username: String(creds.username),
+    credential: String(creds.credential),
+  };
+  if (!server.urls.length) {
+    throw new Error('TURN_SERVER_URL is not configured for the credential provider');
+  }
+
+  turnCredentialsCache = { at: now, server };
+  return server;
+};
+
+const buildIceServers = async (userId) => {
+  const iceServers = buildStunServers();
+
+  // Priority: provider fetch > HMAC time-limited > static env credentials.
+  let turnServer = null;
+  let credentialMode = null;
+  if (process.env.TURN_CREDENTIALS_URL) {
+    turnServer = await fetchTurnCredentialsFromProvider();
+    credentialMode = 'provider';
+  } else if (process.env.TURN_STATIC_AUTH_SECRET) {
+    turnServer = buildHmacTurnServer(userId);
+    credentialMode = 'hmac';
+  } else {
+    turnServer = buildStaticTurnServer();
+    credentialMode = turnServer ? 'static' : null;
+  }
+
+  if (turnServer) iceServers.push(turnServer);
+
+  return {
+    iceServers,
+    credentialMode,
+    // Static credentials never expire; only generated ones carry a TTL.
+    ttlSeconds: credentialMode && credentialMode !== 'static' ? TURN_CREDENTIAL_TTL_SECONDS : null,
+    expiresAt:
+      credentialMode && credentialMode !== 'static'
+        ? new Date(Date.now() + TURN_CREDENTIAL_TTL_SECONDS * 1000).toISOString()
+        : null,
+  };
+};
+
+// GET /api/chats/ice-servers
+const getIceServers = async (req, res) => {
+  try {
+    const payload = await buildIceServers(String(req.user._id));
+    // Clients refetch before each call, so a short cache keeps browsers from
+    // re-validating constantly without ever serving stale TURN credentials.
+    res.set('Cache-Control', 'no-store');
+    res.json(payload);
+  } catch (error) {
+    console.error('Error building ICE servers:', error.message);
+    // Still return the STUN-only list: calls can succeed on open networks and
+    // the client surfaces a clear "could not connect" error otherwise.
+    res.json({
+      iceServers: buildStunServers(),
+      credentialMode: null,
+      ttlSeconds: null,
+      expiresAt: null,
+      warning: 'TURN credentials are temporarily unavailable',
+    });
+  }
+};
+
 module.exports = {
   sendMessage,
   getMessages,
@@ -566,7 +837,9 @@ module.exports = {
   getUnreadChatCount,
   markAsRead,
   searchUsers,
+  getCallHistory,
   deleteForMe,
   deleteForEveryone,
   toggleReaction,
+  getIceServers,
 };
