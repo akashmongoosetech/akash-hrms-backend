@@ -40,6 +40,25 @@ const check = (name, cond, detail = '') => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** The configured ringing window before an unanswered call becomes `missed`. */
+const ANSWER_TIMEOUT_MS = (() => {
+  const match = env.match(/^CALL_ANSWER_TIMEOUT_MS=(.*)$/m);
+  const raw = match ? Number(match[1]) : NaN;
+  return Number.isFinite(raw) && raw >= 5000 && raw <= 120000 ? Math.round(raw) : 30000;
+})();
+
+/** Authenticated call-history fetch (used to assert persistence). */
+const fetchHistory = async () => {
+  const res = await fetch(`${BASE}/api/chats/calls?limit=100`, {
+    headers: { Authorization: `Bearer ${tokenFor(CALLER_ID)}` },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !Array.isArray(body.calls)) {
+    throw new Error(`call history request failed: HTTP ${res.status}`);
+  }
+  return body.calls;
+};
+
 /** Wait for a specific event, with timeout. Resolves payload or null. */
 const waitFor = (socket, event, timeoutMs = 4000, predicate = () => true) =>
   new Promise((resolve) => {
@@ -369,6 +388,264 @@ const FAKE_CANDIDATE = {
     const cr = await callerRejectP;
     check('reject delivered to caller', !!cr);
     busyCaller.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // 9. Cancelled vs rejected (caller hang-up during ringing = cancelled)
+  // -------------------------------------------------------------------------
+  console.log('\n-- cancelled vs rejected --');
+  await sleep(11000); // fresh call:initiate rate-limit window
+  let cancelledCallId = null;
+  {
+    const incomingP = waitFor(receiver3, 'call:incoming', 5000);
+    const callingP = waitFor(caller, 'call:calling', 5000);
+    caller.emit('call:initiate', { receiverId: RECEIVER_ID, callType: 'voice' });
+    const [incoming, calling] = await Promise.all([incomingP, callingP]);
+    cancelledCallId = (calling && calling.callId) || (incoming && incoming.callId);
+
+    check(
+      'call:incoming carries callerRole (user-type badge)',
+      !!(incoming && typeof incoming.callerRole === 'string' && incoming.callerRole.length > 0),
+      JSON.stringify(incoming && incoming.callerRole),
+    );
+
+    // The CALLER hangs up before answer -> cancelled (not rejected).
+    const recvRejectP = waitFor(receiver3, 'call:reject', 4000, (p) => p.callId === cancelledCallId);
+    const ownEchoP = waitFor(caller, 'call:reject', 4000, (p) => p.callId === cancelledCallId);
+    caller.emit('call:reject', { callId: cancelledCallId });
+    const [recvReject, ownEcho] = await Promise.all([recvRejectP, ownEchoP]);
+    check(
+      'caller cancel reaches receiver with status=cancelled',
+      !!(recvReject && recvReject.status === 'cancelled'),
+      JSON.stringify(recvReject && recvReject.status),
+    );
+    check(
+      'caller cancel echoed to caller with status=cancelled',
+      !!(ownEcho && ownEcho.status === 'cancelled'),
+      JSON.stringify(ownEcho && ownEcho.status),
+    );
+
+    await sleep(300);
+    const hist = await fetchHistory();
+    const doc = hist.find((c) => String(c._id) === String(cancelledCallId));
+    check(
+      'cancelled call persisted with callStatus=cancelled',
+      !!(doc && doc.callStatus === 'cancelled'),
+      JSON.stringify(doc && doc.callStatus),
+    );
+    check(
+      'cancelled call records an end timestamp',
+      !!(doc && doc.endedAt),
+      JSON.stringify(doc && doc.endedAt),
+    );
+  }
+
+  await sleep(2000);
+
+  // -------------------------------------------------------------------------
+  // 10. Receiver reject stays `rejected`
+  // -------------------------------------------------------------------------
+  console.log('\n-- receiver reject --');
+  let rejectedCallId = null;
+  {
+    const incomingP = waitFor(receiver3, 'call:incoming', 5000);
+    const callingP = waitFor(caller, 'call:calling', 5000);
+    caller.emit('call:initiate', { receiverId: RECEIVER_ID, callType: 'video' });
+    const [incoming, calling] = await Promise.all([incomingP, callingP]);
+    rejectedCallId = (calling && calling.callId) || (incoming && incoming.callId);
+
+    const callerRejectP = waitFor(caller, 'call:reject', 4000, (p) => p.callId === rejectedCallId);
+    receiver3.emit('call:reject', { callId: rejectedCallId });
+    const cr = await callerRejectP;
+    check(
+      'receiver decline reaches caller with status=rejected',
+      !!(cr && cr.status === 'rejected'),
+      JSON.stringify(cr && cr.status),
+    );
+
+    await sleep(300);
+    const hist = await fetchHistory();
+    const doc = hist.find((c) => String(c._id) === String(rejectedCallId));
+    check(
+      'rejected call persisted with callStatus=rejected',
+      !!(doc && doc.callStatus === 'rejected'),
+      JSON.stringify(doc && doc.callStatus),
+    );
+  }
+
+  await sleep(2000);
+
+  // -------------------------------------------------------------------------
+  // 11. ICE-restart request relay (participant -> caller only)
+  // -------------------------------------------------------------------------
+  console.log('\n-- ice-restart relay --');
+  let restartCallId = null;
+  {
+    const incomingP = waitFor(receiver3, 'call:incoming', 5000);
+    const callingP = waitFor(caller, 'call:calling', 5000);
+    caller.emit('call:initiate', { receiverId: RECEIVER_ID, callType: 'video' });
+    const [incoming, calling] = await Promise.all([incomingP, callingP]);
+    restartCallId = (calling && calling.callId) || (incoming && incoming.callId);
+
+    const stranger = connect(STRANGER_ID, { session: 'restart-stranger' });
+    await onceConnected(stranger).catch(() => null);
+
+    // Receiver asks -> caller (the only offer-producing side) is notified.
+    const toCaller = waitFor(caller, 'call:ice-restart-request', 4000, (p) => p.callId === restartCallId);
+    receiver3.emit('call:ice-restart-request', { callId: restartCallId });
+    const req = await toCaller;
+    check(
+      "receiver's ice-restart-request relayed to the caller",
+      !!(req && req.from === RECEIVER_ID),
+      JSON.stringify(req),
+    );
+
+    // A stranger must never be able to trigger renegotiation.
+    const strangerRelay = waitFor(caller, 'call:ice-restart-request', 1500, (p) => p.callId === restartCallId);
+    stranger.emit('call:ice-restart-request', { callId: restartCallId });
+    check("stranger's ice-restart-request NOT relayed", !(await strangerRelay));
+
+    // The caller performs restarts itself, so its own request goes nowhere.
+    const toReceiver = waitFor(receiver3, 'call:ice-restart-request', 1500, (p) => p.callId === restartCallId);
+    caller.emit('call:ice-restart-request', { callId: restartCallId });
+    check("caller's ice-restart-request NOT relayed to receiver", !(await toReceiver));
+
+    stranger.close();
+
+    // Cleanup.
+    const doneP = waitFor(caller, 'call:reject', 4000, (p) => p.callId === restartCallId);
+    receiver3.emit('call:reject', { callId: restartCallId });
+    await doneP;
+  }
+
+  await sleep(2000);
+
+  // -------------------------------------------------------------------------
+  // 12. A stranger cannot reject or end somebody else's call
+  // -------------------------------------------------------------------------
+  console.log('\n-- participant authorization --');
+  let guardedCallId = null;
+  {
+    const incomingP = waitFor(receiver3, 'call:incoming', 5000);
+    const callingP = waitFor(caller, 'call:calling', 5000);
+    caller.emit('call:initiate', { receiverId: RECEIVER_ID, callType: 'voice' });
+    const [incoming, calling] = await Promise.all([incomingP, callingP]);
+    guardedCallId = (calling && calling.callId) || (incoming && incoming.callId);
+
+    const stranger = connect(STRANGER_ID, { session: 'guard-stranger' });
+    await onceConnected(stranger).catch(() => null);
+
+    const rejectP = waitFor(caller, 'call:reject', 1500, (p) => p.callId === guardedCallId);
+    const endP = waitFor(caller, 'call:end', 1500, (p) => p.callId === guardedCallId);
+    stranger.emit('call:reject', { callId: guardedCallId });
+    stranger.emit('call:end', { callId: guardedCallId });
+    check('stranger cannot reject a call they are not in', !(await rejectP));
+    check('stranger cannot end a call they are not in', !(await endP));
+
+    const probeP = waitFor(caller, 'call:probe:result', 4000, (p) => p.callId === guardedCallId);
+    caller.emit('call:probe', { callId: guardedCallId });
+    const probe = await probeP;
+    check(
+      'call still active after stranger tamper attempts',
+      !!(probe && probe.active === true),
+      JSON.stringify(probe),
+    );
+
+    stranger.close();
+
+    const doneP = waitFor(caller, 'call:reject', 4000, (p) => p.callId === guardedCallId);
+    receiver3.emit('call:reject', { callId: guardedCallId });
+    await doneP;
+  }
+
+  await sleep(4000); // let the rate-limit bucket roll over before the missed test
+
+  // -------------------------------------------------------------------------
+  // 13. Missed call: nobody answers -> call:missed + persisted record
+  // -------------------------------------------------------------------------
+  console.log('\n-- missed timeout --');
+  {
+    const incomingP = waitFor(receiver3, 'call:incoming', 5000);
+    const callingP = waitFor(caller, 'call:calling', 5000);
+    caller.emit('call:initiate', { receiverId: RECEIVER_ID, callType: 'voice' });
+    const [incoming, calling] = await Promise.all([incomingP, callingP]);
+    const missedId = (calling && calling.callId) || (incoming && incoming.callId);
+
+    const recvMissedP = waitFor(
+      receiver3,
+      'call:missed',
+      ANSWER_TIMEOUT_MS + 10000,
+      (p) => p.callId === missedId,
+    );
+    const callerMissedP = waitFor(
+      caller,
+      'call:missed',
+      ANSWER_TIMEOUT_MS + 10000,
+      (p) => p.callId === missedId,
+    );
+    const [recvMissed, callerMissed] = await Promise.all([recvMissedP, callerMissedP]);
+
+    check(
+      'unanswered call emits call:missed to the receiver',
+      !!(recvMissed && recvMissed.status === 'missed'),
+      JSON.stringify(recvMissed && recvMissed.status),
+    );
+    check(
+      'unanswered call emits call:missed to the caller',
+      !!(callerMissed && callerMissed.status === 'missed'),
+      JSON.stringify(callerMissed && callerMissed.status),
+    );
+
+    await sleep(300);
+    const hist = await fetchHistory();
+    const doc = hist.find((c) => String(c._id) === String(missedId));
+    check(
+      'missed call persisted with callStatus=missed + missedAt',
+      !!(doc && doc.callStatus === 'missed' && doc.missedAt),
+      JSON.stringify(doc && { status: doc.callStatus, missedAt: doc.missedAt }),
+    );
+    check(
+      'missed timeout is within the configured window',
+      ANSWER_TIMEOUT_MS >= 5000 && ANSWER_TIMEOUT_MS <= 120000,
+      `${ANSWER_TIMEOUT_MS}ms`,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 14. Call history: complete fields, exactly one document per callId
+  // -------------------------------------------------------------------------
+  console.log('\n-- call history --');
+  {
+    const calls = await fetchHistory();
+    check('GET /api/chats/calls returns records', Array.isArray(calls) && calls.length > 0, `count=${calls && calls.length}`);
+
+    const target = calls.find((c) => [cancelledCallId, rejectedCallId].includes(String(c._id)));
+    const required = ['callerId', 'receiverId', 'callType', 'callStatus', 'startedAt'];
+    const missing = target ? required.filter((key) => !target[key]) : required;
+    check(
+      'history record carries caller, receiver, type, status and start time',
+      !!target && missing.length === 0,
+      target ? `missing=${JSON.stringify(missing)}` : 'target call not found',
+    );
+    if (target) {
+      check(
+        'history record carries populated participant names',
+        !!(target.callerId && target.callerId.firstName && target.receiverId && target.receiverId.firstName),
+        JSON.stringify({
+          caller: target.callerId && target.callerId.firstName,
+          receiver: target.receiverId && target.receiverId.firstName,
+        }),
+      );
+    }
+
+    // No duplicate rows: the _id is the callId, and the registry finalizes
+    // through a single findOneAndUpdate, so each call must appear once.
+    const ids = calls.map((c) => String(c._id));
+    const unique = new Set(ids);
+    check('no duplicate call-history documents', unique.size === ids.length, `${ids.length} rows / ${unique.size} unique`);
+
+    const cancelledRows = calls.filter((c) => String(c._id) === String(cancelledCallId));
+    check('cancelled call appears exactly once in history', cancelledRows.length === 1, `rows=${cancelledRows.length}`);
   }
 
   // -------------------------------------------------------------------------

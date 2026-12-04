@@ -122,7 +122,13 @@ if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
 // Persisted to MongoDB via the `Call` model so missed/ended calls survive
 // server restarts and are visible on next login.
 // ---------------------------------------------------------------------------
-const CALL_ANSWER_TIMEOUT_MS = 30 * 1000;
+const CALL_ANSWER_TIMEOUT_MS = (() => {
+  // Configurable so deployments can tune the "missed" window (30–45s is the
+  // typical WhatsApp-like range). Invalid values fall back to 30s.
+  const raw = Number(process.env.CALL_ANSWER_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw < 5000 || raw > 120000) return 30 * 1000;
+  return Math.round(raw);
+})();
 
 // callId -> call entry
 const activeCalls = new Map();
@@ -167,16 +173,16 @@ const getActiveCallForUser = (userId) => {
   for (const entry of activeCalls.values()) {
     if (
       (entry.callerId === id || entry.receiverId === id) &&
-      entry.callStatus !== 'ended' &&
-      entry.callStatus !== 'rejected' &&
-      entry.callStatus !== 'missed' &&
-      entry.callStatus !== 'failed'
+      !['ended', 'rejected', 'cancelled', 'missed', 'failed'].includes(entry.callStatus)
     ) {
       return entry;
     }
   }
   return null;
 };
+
+/** Call states in which nothing may be relayed and no call is "live". */
+const TERMINAL_CALL_STATUSES = ['ended', 'rejected', 'cancelled', 'missed', 'failed'];
 
 const clearAnswerTimeout = (entry) => {
   if (entry.answerTimeoutTimer) {
@@ -227,7 +233,7 @@ const finalizeCall = async (entry, { status, io = null, event = null, extra = {}
 
   if (status === 'missed') entry.missedAt = now;
   if (status === 'rejected') entry.rejectedAt = now;
-  if (status === 'ended' || status === 'failed') {
+  if (status === 'ended' || status === 'failed' || status === 'cancelled') {
     entry.endedAt = now;
     if (entry.answeredAt) {
       entry.duration = Math.max(
@@ -692,7 +698,7 @@ io.on('connection', (socket) => {
 
     startAnswerTimeout(entry, io);
 
-    const callerUser = await User.findById(room).select('firstName lastName photo').lean();
+    const callerUser = await User.findById(room).select('firstName lastName photo role').lean();
     const callerName = callerUser
       ? `${callerUser.firstName || ''} ${callerUser.lastName || ''}`.trim() || 'A teammate'
       : 'A teammate';
@@ -705,6 +711,8 @@ io.on('connection', (socket) => {
       callEventPayload(entry, {
         callerName,
         callerPhoto: callerUser?.photo || null,
+        // User-type badge on the incoming popup (Employee / HR / Manager / ...).
+        callerRole: callerUser?.role || null,
         startedAt: entry.startedAt.toISOString(),
       }),
     );
@@ -761,11 +769,16 @@ io.on('connection', (socket) => {
     if (!isReceiver && !isCaller) return;
     if (entry.callStatus !== 'calling' && entry.callStatus !== 'ringing') return;
 
+    // The SAME event carries two different outcomes, decided by who pressed
+    // it: the caller hanging up before answer = `cancelled`, the receiver
+    // declining = `rejected`. Call history must distinguish the two.
+    const finalStatus = isCaller ? 'cancelled' : 'rejected';
+
     await finalizeCall(entry, {
-      status: 'rejected',
+      status: finalStatus,
       io,
       event: 'call:reject',
-      extra: { rejectorId: room },
+      extra: { rejectorId: room, rejectorRole: isCaller ? 'caller' : 'receiver' },
     });
   });
 
@@ -829,7 +842,7 @@ io.on('connection', (socket) => {
       });
     }
     if (expectedSender && expectedSender !== (isCaller ? 'caller' : 'receiver')) return;
-    if (['ended', 'rejected', 'missed', 'failed'].includes(entry.callStatus)) return;
+    if (TERMINAL_CALL_STATUSES.includes(entry.callStatus)) return;
 
     const body = validate(data);
     if (!body) return;
@@ -870,6 +883,25 @@ io.on('connection', (socket) => {
     }),
   );
 
+  // Receiver-side ICE recovery. Only the CALLER may send an offer (enforced
+  // above), so when the receiver's media path dies it asks the caller to
+  // perform the restart instead. Relayed participant-to-caller ONLY — never
+  // broadcast — so a stranger cannot trigger renegotiation in someone else's
+  // call, and the caller cannot be spammed (rate limited).
+  socket.on('call:ice-restart-request', (payload = {}) => {
+    const data = safePayload(payload);
+    const entry = getCall(data.callId);
+    if (!entry) return;
+    if (entry.receiverId !== room) return; // only the receiver may ask
+    if (TERMINAL_CALL_STATUSES.includes(entry.callStatus)) return;
+    if (!allowEvent(socket, 'call:ice-restart-request', 3)) return;
+
+    io.to(entry.callerId).emit('call:ice-restart-request', {
+      callId: entry.callId,
+      from: room,
+    });
+  });
+
   // A client that just reconnected asks whether its call still exists on the
   // server (the disconnect handler may have ended it while the client was
   // away, and the client missed that event). Answered only to the requester.
@@ -883,7 +915,7 @@ io.on('connection', (socket) => {
     const isCaller = entry.callerId === room;
     const isReceiver = entry.receiverId === room;
     if (!isCaller && !isReceiver) return; // not a participant: stay silent
-    const active = !['ended', 'rejected', 'missed', 'failed'].includes(entry.callStatus);
+    const active = !TERMINAL_CALL_STATUSES.includes(entry.callStatus);
     socket.emit('call:probe:result', { callId: entry.callId, active });
   });
 

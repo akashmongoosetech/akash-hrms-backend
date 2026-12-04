@@ -6,7 +6,17 @@ const callSchema = new mongoose.Schema({
   callType: { type: String, enum: ['voice', 'video'], required: true, index: true },
   callStatus: {
     type: String,
-    enum: ['calling', 'ringing', 'connected', 'rejected', 'busy', 'missed', 'ended', 'failed'],
+    enum: [
+      'calling',
+      'ringing',
+      'connected',
+      'rejected',
+      'cancelled',
+      'busy',
+      'missed',
+      'ended',
+      'failed',
+    ],
     required: true,
     index: true,
   },
