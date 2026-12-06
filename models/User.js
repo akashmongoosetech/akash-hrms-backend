@@ -49,6 +49,23 @@ const userSchema = new mongoose.Schema({
   role: { type: String, enum: ['Employee', 'Admin', 'SuperAdmin', 'HR', 'Manager'], default: 'Employee' },
   status: { type: String, enum: ['Active', 'Inactive', 'Deleted'], default: 'Active' },
   trackingEnabled: { type: Boolean, default: false },
+
+  /**
+   * Last location-permission state reported by the employee's device.
+   *
+   * Only the *state* is stored (never a coordinate), so the admin dashboard
+   * can honestly distinguish "not tracked because permission is unavailable"
+   * from "offline". Updated by POST /api/location/permission.
+   */
+  locationPermission: {
+    state: {
+      type: String,
+      enum: ['granted', 'denied', 'prompt', 'unsupported', 'unavailable', 'unknown'],
+      default: 'unknown',
+    },
+    updatedAt: { type: Date, default: null },
+  },
+
   department: { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
   leaveBalance: {
     vacation: { type: Number, default: 20 },

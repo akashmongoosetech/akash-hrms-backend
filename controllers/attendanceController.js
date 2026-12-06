@@ -5,8 +5,9 @@ const axios = require('axios');
 const Attendance = require('../models/Attendance');
 const PunchTime = require('../models/PunchTime');
 const User = require('../models/User');
-const Location = require('../models/Location');
+const TrackingSession = require('../models/TrackingSession');
 const attendanceUpload = require('../middleware/attendanceUpload');
+const trackingService = require('../services/trackingService');
 
 const ACCURACY_THRESHOLD = Number(
   process.env.PUNCH_IN_ACCURACY_THRESHOLD || process.env.ATTENDANCE_ACCURACY_THRESHOLD || 250
@@ -324,21 +325,38 @@ const punchIn = async (req, res, next) => {
       },
     });
 
-    // Start employee tracking on punch-in
+    // Start attendance-based tracking on punch-in (tracking condition 2).
+    // The punch coordinates enter the same shared fix pipeline as live
+    // updates, so the map, history and geofences all see them identically.
     try {
       await User.findByIdAndUpdate(employeeId, { trackingEnabled: true });
 
-      // Save punch-in location to Location collection for tracking
+      const session = await TrackingSession.ensureActive(employeeId, 'attendance', {
+        attendanceSessionId: attendance._id,
+      });
+
       const punchLocation = serialized.punchIn.location;
+      let becameOnline = false;
+      let alerts = [];
+
       if (punchLocation && punchLocation.latitude != null && punchLocation.longitude != null) {
-        await Location.updateLatestLocation(employeeId, {
+        const recorded = await trackingService.recordFix(employeeId, {
           latitude: punchLocation.latitude,
           longitude: punchLocation.longitude,
           accuracy: punchLocation.accuracy || 0,
+          altitude: null,
+          heading: null,
+          speed: null,
           address: punchLocation.address || '',
+          deviceInfo: attendance.deviceInfo || {},
           timestamp: punchLocation.capturedAt || serialized.punchInTime,
-          trackingStatus: 'Active'
+          trackingSource: 'attendance',
+          attendanceSessionId: attendance._id,
+          sessionId: session._id,
+          trackingStatus: 'Active',
         });
+        becameOnline = recorded.becameOnline;
+        alerts = recorded.alerts;
       }
 
       const io = req.app.get('io');
@@ -347,8 +365,22 @@ const punchIn = async (req, res, next) => {
           employeeId,
           employee: serialized.employee,
           timestamp: serialized.punchInTime,
-          trackingStatus: 'Active'
+          trackingStatus: 'Active',
+          source: 'attendance',
+          attendanceId: attendance._id,
         });
+
+        if (becameOnline) {
+          io.to('tracking-admins').emit('tracking:employee:online', {
+            employeeId: String(employeeId),
+            timestamp: new Date(serialized.punchInTime).toISOString(),
+            trackingSource: 'attendance',
+          });
+        }
+      }
+
+      if (alerts && alerts.length > 0) {
+        console.log(`Geofence alerts on punch-in for ${employeeId}: ${alerts.length}`);
       }
     } catch (trackErr) {
       console.error('Tracking start integration error:', trackErr.message);
@@ -441,33 +473,53 @@ const punchOut = async (req, res, next) => {
       },
     });
 
-    // Save punch-out location to Location collection for tracking
+    // Stop attendance-based tracking on punch-out. Login-based tracking is
+    // independent and keeps running when the employee is still logged in
+    // (Scenario 3), so the stored status only drops to Inactive when no
+    // session of any kind remains.
     try {
+      await TrackingSession.stopActive(employeeId, 'attendance', 'punch-out');
+
+      const loginSession = await TrackingSession.findOne({
+        employeeId,
+        source: 'login',
+        status: 'active',
+      })
+        .select('_id')
+        .lean();
+      const anyActive = await TrackingSession.hasActiveSession(employeeId);
+
       const punchOutLocation = serialized.punchOut.location;
       if (punchOutLocation && punchOutLocation.latitude != null && punchOutLocation.longitude != null) {
-        await Location.updateLatestLocation(employeeId, {
+        await trackingService.recordFix(employeeId, {
           latitude: punchOutLocation.latitude,
           longitude: punchOutLocation.longitude,
           accuracy: punchOutLocation.accuracy || 0,
+          altitude: null,
+          heading: null,
+          speed: null,
           address: punchOutLocation.address || '',
+          deviceInfo: updated.deviceInfo || {},
           timestamp: punchOutLocation.capturedAt || serialized.punchOutTime,
-          trackingStatus: 'Inactive'
+          trackingSource: 'attendance',
+          attendanceSessionId: updated._id,
+          sessionId: loginSession ? loginSession._id : null,
+          trackingStatus: anyActive ? 'Active' : 'Inactive',
         });
       }
-    } catch (locErr) {
-      console.error('Punch-out location save error:', locErr.message);
-    }
 
-    // Stop employee tracking on punch-out
-    try {
-      await User.findByIdAndUpdate(employeeId, { trackingEnabled: false });
+      await User.findByIdAndUpdate(employeeId, { trackingEnabled: anyActive });
+
       const io = req.app.get('io');
       if (io) {
         io.to('tracking-admins').emit('tracking:stop', {
           employeeId,
           employee: serialized.employee,
           timestamp: serialized.punchOutTime,
-          trackingStatus: 'Inactive'
+          trackingStatus: anyActive ? 'Active' : 'Inactive',
+          source: 'attendance',
+          attendanceId: updated._id,
+          loginTrackingContinues: !!loginSession,
         });
       }
     } catch (trackErr) {

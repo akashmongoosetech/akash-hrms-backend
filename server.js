@@ -10,10 +10,12 @@ const socketIo = require('socket.io');
 const webpush = require('web-push');
 const cron = require('node-cron');
 const connectDB = require('./config/db');
+const trackingService = require('./services/trackingService');
 const PunchTime = require('./models/PunchTime');
 const Report = require('./models/Report');
 const User = require('./models/User');
 const Attendance = require('./models/Attendance');
+const TrackingSession = require('./models/TrackingSession');
 const Call = require('./models/Call');
 const Message = require('./models/Message');
 
@@ -361,7 +363,7 @@ app.use((err, req, res, next) => {
   if (err && (err.status || err.statusCode)) {
     return res
       .status(Number(err.status || err.statusCode) || 400)
-      .json({ message: err.message || 'Request failed' });
+      .json({ message: err.message || 'Request failed', ...(err.code ? { code: err.code } : {}) });
   }
 
   if (err && err.name === 'MulterError') {
@@ -989,6 +991,20 @@ if (typeof presenceSweep.unref === 'function') presenceSweep.unref();
 // Make io accessible to routes
 app.set('io', io);
 
+// ---------------------------------------------------------------------------
+// Tracking background maintenance
+// ---------------------------------------------------------------------------
+// Seed the "latest location" collection from pre-existing history once the
+// database is reachable (one-time per process, idempotent).
+mongoose.connection.once('open', () => {
+  trackingService
+    .backfillLatestLocations()
+    .catch((err) => console.error('Location backfill error:', err.message));
+});
+
+// Periodic: demote stale employees, close idle sessions, flush history.
+trackingService.startSweeper(app, 30000);
+
 // Cron job for automatic punch-out at midnight
 cron.schedule('0 0 * * *', async () => {
   console.log('Running midnight auto-punch-out job');
@@ -1057,6 +1073,17 @@ cron.schedule('0 0 * * *', async () => {
       await record.save();
     }
 
+    // Close the matching attendance *tracking* sessions so login-based
+    // tracking (still open for anyone not logged out) is the only one left
+    // after midnight.
+    await TrackingSession.updateMany(
+      { source: 'attendance', status: 'active' },
+      { $set: { status: 'stopped', endedAt: now, stopReason: 'server-idle' } }
+    );
+
+    // Persist any buffered history points before the day rolls over.
+    await trackingService.flushHistoryNow();
+
     console.log(`Auto-punched out ${punchedInEmployees.length} employees`);
   } catch (error) {
     console.error('Error in midnight auto-punch-out job:', error);
@@ -1065,3 +1092,23 @@ cron.schedule('0 0 * * *', async () => {
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+// Flush buffered location history on shutdown so the last few fixes are not
+// lost when the process restarts (Render deploys, Ctrl-C, crash drills).
+let shuttingDown = false;
+const shutdown = async (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received, flushing location history...`);
+  try {
+    await trackingService.flushHistoryNow();
+  } catch (err) {
+    console.error('Shutdown history flush failed:', err.message);
+  }
+  // Exit explicitly: the unref'd timers and open sockets otherwise keep the
+  // process alive after the server has stopped accepting connections.
+  process.exit(0);
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

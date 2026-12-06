@@ -1,6 +1,8 @@
 const PunchTime = require('../models/PunchTime');
 const Attendance = require('../models/Attendance');
 const User = require('../models/User');
+const TrackingSession = require('../models/TrackingSession');
+const trackingService = require('../services/trackingService');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -121,6 +123,32 @@ const punchIn = async (req, res) => {
     await punchTime.save();
     await attendance.save();
 
+    // Start attendance-based tracking and feed the punch coordinates into the
+    // shared location pipeline (same behaviour as the /api/attendance path).
+    try {
+      const session = await TrackingSession.ensureActive(employee, 'attendance', {
+        attendanceSessionId: attendance._id,
+      });
+      await trackingService.recordFix(employee, {
+        latitude: location.latitude,
+        longitude: location.longitude,
+        accuracy: location.accuracy,
+        altitude: null,
+        heading: null,
+        speed: null,
+        address: location.address || '',
+        deviceInfo: attendance.deviceInfo || {},
+        timestamp: new Date(),
+        trackingSource: 'attendance',
+        attendanceSessionId: attendance._id,
+        sessionId: session._id,
+        trackingStatus: 'Active',
+      });
+      await User.findByIdAndUpdate(employee, { trackingEnabled: true });
+    } catch (trackErr) {
+      console.error('Tracking start integration error:', trackErr.message);
+    }
+
     // Emit socket event for live updates
     const io = req.app.get('io');
     io.emit('punch-in', { employee: req.user, punchTime, attendance });
@@ -156,6 +184,26 @@ const punchOut = async (req, res) => {
     punchTime.totalDuration = totalDuration;
 
     await punchTime.save();
+
+    // Stop attendance-based tracking; login-based tracking keeps running when
+    // the employee is still logged in.
+    try {
+      await TrackingSession.stopActive(employee, 'attendance', 'punch-out');
+      const anyActive = await TrackingSession.hasActiveSession(employee);
+      await User.findByIdAndUpdate(employee, { trackingEnabled: anyActive });
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to('tracking-admins').emit('tracking:stop', {
+          employeeId: String(employee),
+          timestamp: punchOutTime.toISOString(),
+          trackingStatus: anyActive ? 'Active' : 'Inactive',
+          source: 'attendance',
+        });
+      }
+    } catch (trackErr) {
+      console.error('Tracking stop integration error:', trackErr.message);
+    }
 
     // Emit socket event for live updates
     const io = req.app.get('io');
