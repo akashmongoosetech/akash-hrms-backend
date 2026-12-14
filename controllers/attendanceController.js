@@ -8,6 +8,21 @@ const User = require('../models/User');
 const TrackingSession = require('../models/TrackingSession');
 const attendanceUpload = require('../middleware/attendanceUpload');
 const trackingService = require('../services/trackingService');
+const { withTransaction } = require('../utils/transactions');
+
+// Check if MongoDB supports transactions (replica set)
+const supportsTransactions = () => {
+  try {
+    return mongoose.connection.readyState === 1 && 
+      mongoose.connection.client && 
+      mongoose.connection.client.topology && 
+      mongoose.connection.client.topology.s && 
+      mongoose.connection.client.topology.s.options && 
+      mongoose.connection.client.topology.s.options.replicaSet;
+  } catch {
+    return false;
+  }
+};
 
 const ACCURACY_THRESHOLD = Number(
   process.env.PUNCH_IN_ACCURACY_THRESHOLD || process.env.ATTENDANCE_ACCURACY_THRESHOLD || 250
@@ -222,35 +237,49 @@ const emit = (req, event, payload) => {
 };
 
 /** Keep the legacy PunchTime collection in sync so older screens/reports work. */
-const syncLegacyPunchIn = async (employeeId, punchInTime) => {
+const syncLegacyPunchIn = async (employeeId, punchInTime, session = null) => {
   try {
     const start = new Date(punchInTime);
     start.setHours(0, 0, 0, 0);
-    const active = await PunchTime.findOne({
+    const query = {
       employee: employeeId,
       punchOutTime: null,
       punchInTime: { $gte: start },
-    });
+    };
+    const active = session 
+      ? await PunchTime.findOne(query).session(session)
+      : await PunchTime.findOne(query);
     if (active) return;
-    await PunchTime.create({ employee: employeeId, punchInTime });
+    if (session) {
+      await PunchTime.create([{ employee: employeeId, punchInTime }], { session });
+    } else {
+      await PunchTime.create({ employee: employeeId, punchInTime });
+    }
   } catch (err) {
     console.error('Legacy punch-in sync failed:', err.message);
   }
 };
 
-const syncLegacyPunchOut = async (employeeId, punchOutTime) => {
+const syncLegacyPunchOut = async (employeeId, punchOutTime, session = null) => {
   try {
     const start = new Date(punchOutTime);
     start.setHours(0, 0, 0, 0);
-    const active = await PunchTime.findOne({
+    const query = {
       employee: employeeId,
       punchOutTime: null,
       punchInTime: { $gte: start },
-    }).sort({ punchInTime: -1 });
+    };
+    const active = session
+      ? await PunchTime.findOne(query).sort({ punchInTime: -1 }).session(session)
+      : await PunchTime.findOne(query).sort({ punchInTime: -1 });
     if (!active) return;
     active.punchOutTime = punchOutTime;
     active.totalDuration = Math.max(0, new Date(punchOutTime) - new Date(active.punchInTime));
-    await active.save();
+    if (session) {
+      await active.save({ session });
+    } else {
+      await active.save();
+    }
   } catch (err) {
     console.error('Legacy punch-out sync failed:', err.message);
   }
@@ -284,9 +313,11 @@ const punchIn = async (req, res, next) => {
     const location = parseLocation(req.body);
     const selfieRef = validateUploadedSelfie(req.file);
 
-    let attendance;
-    try {
-      attendance = await Attendance.create({
+    // Use transaction for atomic operations (falls back if not supported)
+    const useTransactions = supportsTransactions();
+    const result = await withTransaction(async (session) => {
+      const createOptions = session ? { session } : {};
+      const attendance = await Attendance.create([{
         employeeId,
         date: start,
         dateKey,
@@ -296,16 +327,15 @@ const punchIn = async (req, res, next) => {
         status: 'punched-in',
         verificationStatus: 'pending',
         deviceInfo: parseDeviceInfo(req.body.deviceInfo),
-      });
-    } catch (err) {
-      removeLocalFile(req.file);
-      if (err && err.code === 11000) {
-        throw new HttpError(409, 'An attendance session already exists for today.');
-      }
-      throw err;
-    }
+      }], createOptions);
 
-    await syncLegacyPunchIn(employeeId, now);
+      // Sync legacy PunchTime collection within transaction (or without if not supported)
+      await syncLegacyPunchIn(employeeId, now, session);
+
+      return attendance[0];
+    });
+
+    const attendance = result;
 
     const populated = await Attendance.findById(attendance._id).populate(
       'employeeId',
@@ -428,29 +458,37 @@ const punchOut = async (req, res, next) => {
       Math.round((now.getTime() - new Date(record.punchInTime).getTime()) / 60000)
     );
 
-    // Conditional update makes duplicate/concurrent punch-outs safe: only the
-    // first request can transition the session from punched-in to punched-out.
-    const updated = await Attendance.findOneAndUpdate(
-      { _id: record._id, status: 'punched-in' },
-      {
-        $set: {
-          punchOutTime: now,
-          punchOutSelfie: selfieRef,
-          punchOutLocation: location,
-          totalWorkingMinutes,
-          status: 'punched-out',
-          autoPunchOut: false,
+    // Use transaction for atomic operations (falls back if not supported)
+    const result = await withTransaction(async (session) => {
+      const updateOptions = session ? { new: true, runValidators: true, session } : { new: true, runValidators: true };
+      // Conditional update makes duplicate/concurrent punch-outs safe: only the
+      // first request can transition the session from punched-in to punched-out.
+      const updated = await Attendance.findOneAndUpdate(
+        { _id: record._id, status: 'punched-in' },
+        {
+          $set: {
+            punchOutTime: now,
+            punchOutSelfie: selfieRef,
+            punchOutLocation: location,
+            totalWorkingMinutes,
+            status: 'punched-out',
+            autoPunchOut: false,
+          },
         },
-      },
-      { new: true, runValidators: true }
-    );
+        updateOptions
+      );
 
-    if (!updated) {
-      removeLocalFile(req.file);
-      throw new HttpError(409, 'You have already punched out for today.');
-    }
+      if (!updated) {
+        throw new HttpError(409, 'You have already punched out for today.');
+      }
 
-    await syncLegacyPunchOut(employeeId, now);
+      // Sync legacy PunchTime collection within transaction (or without if not supported)
+      await syncLegacyPunchOut(employeeId, now, session);
+
+      return updated;
+    });
+
+    const updated = result;
 
     const populated = await Attendance.findById(updated._id).populate(
       'employeeId',

@@ -66,6 +66,18 @@ const userSchema = new mongoose.Schema({
     updatedAt: { type: Date, default: null },
   },
 
+  /**
+   * Location tracking consent given by the employee.
+   * Required for GDPR/privacy compliance.
+   */
+  locationConsent: {
+    given: { type: Boolean, default: false },
+    givenAt: { type: Date },
+    version: { type: String, default: '1.0' }, // For future consent version updates
+    ipAddress: { type: String }, // For audit trail
+    userAgent: { type: String }, // For audit trail
+  },
+
   department: { type: mongoose.Schema.Types.ObjectId, ref: 'Department' },
   leaveBalance: {
     vacation: { type: Number, default: 20 },

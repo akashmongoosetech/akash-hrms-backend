@@ -1,0 +1,20 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  We regret to inform you that your leave application has been <strong>rejected</strong> by <strong>{{approverName}}</strong>.
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #dc3545; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #dc3545;">❌ Leave Rejected</h3>
+  <p style="margin: 5px 0;"><strong>Leave Type:</strong> {{leaveType}}</p>
+  <p style="margin: 5px 0;"><strong>From:</strong> {{startDate}}</p>
+  <p style="margin: 5px 0;"><strong>To:</strong> {{endDate}}</p>
+  <p style="margin: 5px 0;"><strong>Days Requested:</strong> {{daysRequested}}</p>
+  <p style="margin: 5px 0;"><strong>Rejected By:</strong> {{approverName}}</p>
+  {{#if comments}}
+  <p style="margin: 5px 0;"><strong>Reason:</strong> {{comments}}</p>
+  {{/if}}
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  If you have any questions or would like to discuss this further, please contact your manager or HR.
+</p>

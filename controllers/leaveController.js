@@ -1,11 +1,21 @@
 const Leave = require('../models/Leave');
 const Team = require('../models/Team');
+const User = require('../models/User');
 const { notifyUsers, notifySpecificUser, getUserIdsByRoles, getManagerIdsForEmployee } = require('./notificationController');
 
 const formatLeaveDate = (value) => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   return date.toISOString().slice(0, 10);
+};
+
+// Map leave types to leave balance fields
+const leaveTypeToBalanceField = {
+  'Vacation': 'vacation',
+  'Sick': 'sick',
+  'Personal': 'personal',
+  'Casual': 'personal', // Casual leave maps to personal balance
+  'Earned': 'vacation', // Earned leave maps to vacation balance
 };
 
 const requestLeave = async (req, res) => {
@@ -145,7 +155,7 @@ const updateLeaveStatus = async (req, res) => {
       return res.status(400).json({ message: 'Invalid status' });
     }
 
-    const leave = await Leave.findById(id).populate({ path: 'employee', select: 'firstName lastName email photo' });
+    const leave = await Leave.findById(id).populate({ path: 'employee', select: 'firstName lastName email photo leaveBalance' });
     if (!leave) return res.status(404).json({ message: 'Leave not found' });
 
     // Managers may only decide on leave requests for members of their own
@@ -162,6 +172,34 @@ const updateLeaveStatus = async (req, res) => {
     }
 
     const oldStatus = leave.status;
+    const employee = leave.employee;
+    const leaveType = leave.leaveType;
+    const daysRequested = leave.daysRequested;
+    const balanceField = leaveTypeToBalanceField[leaveType];
+
+    // Handle leave balance deduction/restoration
+    if (oldStatus !== status && balanceField && employee) {
+      const user = await User.findById(employee._id || employee);
+      if (user) {
+        if (status === 'Approved' && oldStatus !== 'Approved') {
+          // Deduct leave balance
+          const currentBalance = user.leaveBalance?.[balanceField] || 0;
+          if (currentBalance < daysRequested) {
+            return res.status(400).json({ 
+              message: `Insufficient ${balanceField} leave balance. Available: ${currentBalance}, Requested: ${daysRequested}` 
+            });
+          }
+          user.leaveBalance[balanceField] = currentBalance - daysRequested;
+          await user.save();
+        } else if (oldStatus === 'Approved' && status !== 'Approved') {
+          // Restore leave balance (was approved, now rejected or pending)
+          const currentBalance = user.leaveBalance?.[balanceField] || 0;
+          user.leaveBalance[balanceField] = currentBalance + daysRequested;
+          await user.save();
+        }
+      }
+    }
+
     leave.status = status;
     if (status === 'Approved') {
       leave.approvedBy = req.user._id;
@@ -179,7 +217,7 @@ const updateLeaveStatus = async (req, res) => {
 
     // Populate the leave with updated data for socket emission
     const updatedLeave = await Leave.findById(id)
-      .populate({ path: 'employee', select: 'firstName lastName email photo' })
+      .populate({ path: 'employee', select: 'firstName lastName email photo leaveBalance' })
       .populate({ path: 'approvedBy', select: 'firstName lastName' })
       .populate({ path: 'rejectedBy', select: 'firstName lastName' });
 
@@ -284,8 +322,27 @@ const updateLeave = async (req, res) => {
 const deleteLeave = async (req, res) => {
   try {
     const { id } = req.params;
-    const leave = await Leave.findByIdAndDelete(id);
+    const leave = await Leave.findById(id).populate({ path: 'employee', select: 'firstName lastName email photo leaveBalance' });
     if (!leave) return res.status(404).json({ message: 'Leave not found' });
+
+    // Restore leave balance if leave was approved
+    if (leave.status === 'Approved') {
+      const employee = leave.employee;
+      const leaveType = leave.leaveType;
+      const daysRequested = leave.daysRequested;
+      const balanceField = leaveTypeToBalanceField[leaveType];
+
+      if (balanceField && employee) {
+        const user = await User.findById(employee._id || employee);
+        if (user) {
+          const currentBalance = user.leaveBalance?.[balanceField] || 0;
+          user.leaveBalance[balanceField] = currentBalance + daysRequested;
+          await user.save();
+        }
+      }
+    }
+
+    await Leave.findByIdAndDelete(id);
 
     // Emit to all connected clients for live updates
     const io = req.app.get('io');

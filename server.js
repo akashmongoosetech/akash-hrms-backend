@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
 const mongoose = require('mongoose');
 const path = require('path');
 const fs = require('fs');
@@ -85,6 +86,21 @@ configurePresence({
 app.use(cors({
   origin: corsOrigins,
   credentials: true
+}));
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      scriptSrc: ["'self'"],
+      imgSrc: ["'self'", "data:", "https:"],
+      connectSrc: ["'self'", "https:", "wss:"],
+      fontSrc: ["'self'", "data:"],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+    },
+  },
 }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -316,6 +332,10 @@ app.use('/api/quiz', require('./routes/quiz'));
 app.use('/api/location', require('./routes/location'));
 app.use('/api/geofence', require('./routes/geofence'));
 app.use('/api/attendance', require('./routes/attendance'));
+app.use('/api/attendance-regularization', require('./routes/attendanceRegularization'));
+app.use('/api/shifts', require('./routes/shifts'));
+app.use('/api/audit-logs', require('./routes/auditLogs'));
+app.use('/api/webhooks', require('./routes/webhooks'));
 
 // Liveness/readiness probe. Returns 503 while the database is unreachable so a
 // bad MONGO_URI or a missing Atlas allowlist entry is visible from a browser

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{subject}}</title>
+  <!--[if mso]>
+  <noscript>
+    <xml>
+      <o:OfficeDocumentSettings>
+        <o:PixelsPerInch>96</o:PixelsPerInch>
+      </o:OfficeDocumentSettings>
+    </xml>
+  </noscript>
+  <![endif]-->
+</head>
+<body style="margin: 0; padding: 0; background-color: #f5f7fa; font-family: 'Segoe UI', Arial, sans-serif; -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%;">
+  <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background-color: #f5f7fa;">
+    <tr>
+      <td align="center" style="padding: 40px 20px;">
+        <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="max-width: 650px; background: #ffffff; border-radius: 10px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+          
+          <!-- Header Section -->
+          <tr>
+            <td style="background: linear-gradient(135deg, #007bff, #28a745); text-align: center; padding: 30px;">
+              <img src="https://ik.imagekit.io/sentyaztie/Dlogo.png?updatedAt=1749928182723" alt="SoSapient Logo" style="height: 70px; margin-bottom: 15px; display: block; margin-left: auto; margin-right: auto;" />
+              <h1 style="color: #ffffff; font-size: 26px; margin: 0; font-weight: 600;">{{headerTitle}}</h1>
+            </td>
+          </tr>
+
+          <!-- Main Body -->
+          <tr>
+            <td style="padding: 35px 30px; color: #333333;">
+              {{{content}}}
+              
+              {{#if ctaUrl}}
+              <div style="text-align: center; margin: 35px 0;">
+                <a href="{{ctaUrl}}" style="background: linear-gradient(90deg, #007bff, #28a745); color: #fff; padding: 14px 35px; text-decoration: none; font-size: 16px; border-radius: 50px; display: inline-block; font-weight: bold; box-shadow: 0 4px 10px rgba(0, 123, 255, 0.3);">
+                  {{ctaText}}
+                </a>
+              </div>
+              {{/if}}
+
+              <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;" />
+
+              <p style="font-size: 15px; color: #555; line-height: 1.6;">
+                {{footerMessage}}
+              </p>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="background-color: #f0f0f0; text-align: center; padding: 20px; font-size: 13px; color: #666;">
+              <p style="margin: 5px 0;"><strong>SoSapient Inc.</strong></p>
+              <p style="margin: 5px 0;">B4, GECU IT Park, Ujjain Ring Road, Ujjain (M.P.) 456010</p>
+              <p style="margin: 5px 0;">📞 +91-9685533878 | ✉️ <a href="mailto:hr@sosapient.in" style="color: #007bff; text-decoration: none;">hr@sosapient.in</a></p>
+              <p style="margin-top: 10px; font-size: 12px; color: #999;">© {{currentYear}} SoSapient Inc. All rights reserved.</p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

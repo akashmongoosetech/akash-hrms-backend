@@ -664,7 +664,7 @@ const notifyAssignedEmployee = async ({
     entityId: entityId ? toIdString(entityId) : undefined,
   };
 
-  const created = await Notification.insertOne(document);
+  const created = await Notification.create(document);
 
   // Real-time delivery
   if (io && created) {
@@ -743,7 +743,7 @@ const notifySpecificUser = async ({
     entityId: entityId ? toIdString(entityId) : undefined,
   };
 
-  const created = await Notification.insertOne(document);
+  const created = await Notification.create(document);
 
   // Real-time delivery
   if (io && created) {

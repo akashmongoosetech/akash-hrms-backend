@@ -1,0 +1,35 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+    
+{{#if_eq alertType "missing_punch_in"}}
+<p style="font-size: 16px; line-height: 1.6;">
+  You missed your <strong>punch-in</strong> for today ({{date}}). Please regularize your attendance as soon as possible.
+</p>
+{{/if_eq}}
+
+{{#if_eq alertType "missing_punch_out"}}
+<p style="font-size: 16px; line-height: 1.6;">
+  You missed your <strong>punch-out</strong> for {{date}}. Please regularize your attendance to avoid discrepancies.
+</p>
+{{/if_eq}}
+
+{{#if_eq alertType "late_arrival"}}
+<p style="font-size: 16px; line-height: 1.6;">
+  You arrived late on {{date}} at {{punchInTime}}. According to company policy, this has been recorded as a late arrival.
+</p>
+{{/if_eq}}
+
+<div style="background-color: #f8fafc; border-left: 5px solid #ffc107; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #ffc107;">📋 Attendance Alert</h3>
+  <p style="margin: 5px 0;"><strong>Date:</strong> {{date}}</p>
+  <p style="margin: 5px 0;"><strong>Alert Type:</strong> {{alertTypeLabel}}</p>
+  {{#if punchInTime}}
+  <p style="margin: 5px 0;"><strong>Punch-in Time:</strong> {{punchInTime}}</p>
+  {{/if}}
+  {{#if punchOutTime}}
+  <p style="margin: 5px 0;"><strong>Punch-out Time:</strong> {{punchOutTime}}</p>
+  {{/if}}
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Please take the necessary action to regularize your attendance.
+</p>

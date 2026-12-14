@@ -8,7 +8,10 @@ const {
   getCurrentLocation,
   getMyLocation,
   getLocationStatus,
-  getEmployeesForTracking
+  getEmployeesForTracking,
+  giveLocationConsent,
+  revokeLocationConsent,
+  getLocationConsent,
 } = require('../controllers/locationController');
 const {
   startSession,
@@ -41,6 +44,11 @@ router.post(
 
 router.post('/stop', authenticate, stopTracking);
 router.get('/my-location', authenticate, getMyLocation);
+
+// Consent management
+router.post('/consent/give', authenticate, giveLocationConsent);
+router.post('/consent/revoke', authenticate, revokeLocationConsent);
+router.get('/consent', authenticate, getLocationConsent);
 
 // Tracking lifecycle: login / attendance sessions (Phase 2 conditions).
 router.post(

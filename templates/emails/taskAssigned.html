@@ -1,0 +1,23 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  You have been assigned a new task by <strong>{{assignedBy}}</strong>.
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #007bff; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #007bff;">📋 Task Assignment</h3>
+  <p style="margin: 5px 0;"><strong>Task:</strong> {{taskTitle}}</p>
+  {{#if description}}
+  <p style="margin: 5px 0;"><strong>Description:</strong> {{description}}</p>
+  {{/if}}
+  {{#if dueDate}}
+  <p style="margin: 5px 0;"><strong>Due Date:</strong> {{dueDate}}</p>
+  {{/if}}
+  {{#if priority}}
+  <p style="margin: 5px 0;"><strong>Priority:</strong> {{priority}}</p>
+  {{/if}}
+  <p style="margin: 5px 0;"><strong>Assigned By:</strong> {{assignedBy}}</p>
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Please review the task details and start working on it.
+</p>

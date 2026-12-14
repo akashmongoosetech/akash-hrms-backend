@@ -712,6 +712,107 @@ const getLocationStatus = async (req, res) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// POST /api/location/consent/give
+// Give location tracking consent
+// ---------------------------------------------------------------------------
+const giveLocationConsent = async (req, res) => {
+  try {
+    const employeeId = req.user._id;
+    const { version } = req.body;
+
+    const user = await User.findById(employeeId);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    user.locationConsent = {
+      given: true,
+      givenAt: new Date(),
+      version: version || '1.0',
+      ipAddress: req.ip,
+      userAgent: req.get('User-Agent'),
+    };
+
+    await user.save();
+
+    res.json({ 
+      success: true, 
+      message: 'Location consent given successfully',
+      consent: user.locationConsent 
+    });
+  } catch (err) {
+    console.error('giveLocationConsent error:', err);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// POST /api/location/consent/revoke
+// Revoke location tracking consent
+// ---------------------------------------------------------------------------
+const revokeLocationConsent = async (req, res) => {
+  try {
+    const employeeId = req.user._id;
+
+    const user = await User.findById(employeeId);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    // Stop any active tracking sessions
+    const TrackingSession = require('../models/TrackingSession');
+    await TrackingSession.updateMany(
+      { employeeId, status: 'active' },
+      { $set: { status: 'stopped', endedAt: new Date(), stopReason: 'consent_revoked' } }
+    );
+
+    // Update user consent
+    user.locationConsent = {
+      given: false,
+      givenAt: null,
+      version: user.locationConsent?.version || '1.0',
+      ipAddress: req.ip,
+      userAgent: req.get('User-Agent'),
+    };
+
+    await user.save();
+
+    // Force offline in tracking service
+    const { forceOffline } = require('../services/trackingService');
+    const io = req.app.get('io');
+    if (io) {
+      forceOffline(io, employeeId, 'consent_revoked');
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'Location consent revoked successfully. All tracking stopped.',
+      consent: user.locationConsent 
+    });
+  } catch (err) {
+    console.error('revokeLocationConsent error:', err);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /api/location/consent
+// Get current consent status
+// ---------------------------------------------------------------------------
+const getLocationConsent = async (req, res) => {
+  try {
+    const employeeId = req.user._id;
+
+    const user = await User.findById(employeeId).select('locationConsent');
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    res.json({ 
+      success: true, 
+      consent: user.locationConsent || { given: false } 
+    });
+  } catch (err) {
+    console.error('getLocationConsent error:', err);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
 module.exports = {
   updateLocation,
   stopTracking,
@@ -724,4 +825,7 @@ module.exports = {
   buildLiveList,
   calculateDistance,
   FRESHNESS_THRESHOLD_MS,
+  giveLocationConsent,
+  revokeLocationConsent,
+  getLocationConsent,
 };

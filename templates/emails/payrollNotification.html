@@ -1,0 +1,25 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  {{message}}
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #007bff; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #007bff;">📋 Payroll Details</h3>
+  <p style="margin: 5px 0;"><strong>Month:</strong> {{month}}</p>
+  <p style="margin: 5px 0;"><strong>Year:</strong> {{year}}</p>
+  {{#if grossSalary}}
+  <p style="margin: 5px 0;"><strong>Gross Salary:</strong> ₹{{grossSalary}}</p>
+  {{/if}}
+  {{#if netSalary}}
+  <p style="margin: 5px 0;"><strong>Net Salary:</strong> ₹{{netSalary}}</p>
+  {{/if}}
+  {{#if paymentDate}}
+  <p style="margin: 5px 0;"><strong>Payment Date:</strong> {{paymentDate}}</p>
+  {{/if}}
+</div>
+
+{{#if payslipUrl}}
+<p style="font-size: 16px; line-height: 1.6;">
+  Your payslip is available for download.
+</p>
+{{/if}}

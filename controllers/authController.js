@@ -1,10 +1,11 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const nodemailer = require('nodemailer');
 const User = require('../models/User');
 const DeletedEmployee = require('../models/DeletedEmployee');
 const Notification = require('../models/Notification');
+const { logAudit } = require('../services/auditService');
+const { sendForgotPasswordEmail, sendPasswordChangedEmail } = require('../services/email/emailService');
 
 // Signup accepts multipart/form-data, so every field arrives as a string.
 // The same controller is also reachable with a JSON body. Parse defensively:
@@ -155,10 +156,39 @@ const login = async (req, res) => {
     if (!user || user.status === 'Deleted') return res.status(401).json({ message: 'Invalid credentials' });
 
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(401).json({ message: 'Invalid credentials' });
+    if (!isMatch) {
+      // Audit log failed login attempt
+      await logAudit({
+        actorId: user._id,
+        action: 'LOGIN_FAILED',
+        description: `Failed login attempt for ${email}`,
+        entityType: 'User',
+        entityId: user._id,
+        entityName: `${user.firstName} ${user.lastName}`.trim(),
+        severity: 'medium',
+        status: 'failure',
+        errorMessage: 'Invalid credentials',
+        request: req,
+      }).catch(err => console.error('Audit log failed:', err));
+      
+      return res.status(401).json({ message: 'Invalid credentials' });
+    }
 
     const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
     const refreshToken = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+
+    // Audit log successful login
+    await logAudit({
+      actorId: user._id,
+      action: 'LOGIN_SUCCESS',
+      description: `User ${user.firstName} ${user.lastName} logged in`,
+      entityType: 'User',
+      entityId: user._id,
+      entityName: `${user.firstName} ${user.lastName}`.trim(),
+      severity: 'low',
+      status: 'success',
+      request: req,
+    }).catch(err => console.error('Audit log failed:', err));
 
     // Get unread notifications count
     const unreadCount = await Notification.countDocuments({ user: user._id, read: false });
@@ -192,17 +222,6 @@ const login = async (req, res) => {
   }
 };
 
-// Create transporter for email
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS
-  },
-  secure: true, // Use SSL
-  port: 465 // Gmail SSL port
-});
-
 const forgotPassword = async (req, res) => {
   try {
     const { email } = req.body;
@@ -220,66 +239,10 @@ const forgotPassword = async (req, res) => {
     user.resetPasswordExpires = Date.now() + 3600000; // 1 hour
     await user.save();
 
-    // Send email
+    // Send email via Brevo
     const resetUrl = `${process.env.FRONTEND_URL}/reset-password/${resetToken}`;
-   const mailOptions = {
-  from: process.env.EMAIL_USER,
-  to: email,
-  subject: '🔐 Password Reset Request | Your HRMS Account',
-  html: `
-    <div style="font-family: Arial, sans-serif; background-color: #f5f7fa; padding: 30px;">
-      <div style="max-width: 600px; background-color: #ffffff; margin: auto; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
-        
-        <!-- Header -->
-        <div style="background-color: #007bff; padding: 20px; text-align: center;">
-          <img src="https://ik.imagekit.io/sentyaztie/Dlogo.png?updatedAt=1749928182723" alt="Company Logo" style="height: 60px; margin-bottom: 10px;" />
-          <h1 style="color: #ffffff; margin: 0; font-size: 22px;">Password Reset Request</h1>
-        </div>
-
-        <!-- Body -->
-        <div style="padding: 30px; color: #333333;">
-          <p style="font-size: 16px;">Hi there,</p>
-          <p style="font-size: 16px;">
-            You recently requested to reset your password for your <strong>HRMS</strong> account. Click the button below to proceed:
-          </p>
-
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${resetUrl}" style="background-color: #ffc107; color: #000; padding: 12px 25px; text-decoration: none; font-weight: bold; border-radius: 4px; display: inline-block;">
-              Reset My Password
-            </a>
-          </div>
-
-          <p style="font-size: 14px; color: #555;">
-            This password reset link will expire in <strong>1 hour</strong>. If you did not request a password reset, please ignore this email or contact our support team.
-          </p>
-
-          <p style="font-size: 14px; color: #555;">
-            For your security, please do not share this link with anyone.
-          </p>
-
-          <hr style="border: none; border-top: 1px solid #eaeaea; margin: 30px 0;" />
-
-          <p style="font-size: 14px; color: #555;">
-            Thank you for being part of <strong>SoSapient Inc.</strong>!  
-            <br>We’re always here to help you manage your HR needs with ease and security.
-          </p>
-        </div>
-
-        <!-- Footer -->
-        <div style="background-color: #f0f0f0; text-align: center; padding: 20px; font-size: 13px; color: #666;">
-          <p style="margin: 5px 0;"><strong>SoSapient Inc.</strong></p>
-          <p style="margin: 5px 0;">B4, GECU IT Park, Ujjain Ring Road, Ujjain (M.P.) 456010 </p>
-          <p style="margin: 5px 0;">📞 +91-9685533878 | ✉️ hr@sosapient.in</p>
-          <p style="margin-top: 10px; font-size: 12px; color: #999;">
-            © ${new Date().getFullYear()} SoSapient Inc.. All rights reserved.
-          </p>
-        </div>
-      </div>
-    </div>
-  `
-};
-
-    await transporter.sendMail(mailOptions);
+    await sendForgotPasswordEmail(user, resetUrl);
+    
     res.json({ message: 'Password reset email sent' });
   } catch (err) {
     console.error(err);
@@ -311,6 +274,9 @@ const resetPassword = async (req, res) => {
     user.resetPasswordExpires = undefined;
     await user.save();
 
+    // Send password changed confirmation email
+    await sendPasswordChangedEmail(user);
+
     res.json({ message: 'Password reset successfully' });
   } catch (err) {
     console.error(err);
@@ -318,5 +284,40 @@ const resetPassword = async (req, res) => {
   }
 };
 
-module.exports = { signup, login, forgotPassword, resetPassword };
+const refreshToken = async (req, res) => {
+  try {
+    const { refreshToken } = req.body;
+    if (!refreshToken) return res.status(400).json({ message: 'Refresh token is required' });
+
+    let payload;
+    try {
+      payload = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    } catch (err) {
+      return res.status(401).json({ message: 'Invalid or expired refresh token' });
+    }
+
+    const user = await User.findById(payload.id);
+    if (!user || user.status === 'Deleted') return res.status(401).json({ message: 'User not found or deleted' });
+
+    const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const newRefreshToken = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+
+    const unreadCount = await Notification.countDocuments({ user: user._id, read: false });
+
+    return res.json({
+      token,
+      refreshToken: newRefreshToken,
+      role: user.role,
+      userId: user._id,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      unreadNotifications: unreadCount
+    });
+  } catch (err) {
+    console.error('refreshToken error:', err);
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+module.exports = { signup, login, forgotPassword, resetPassword, refreshToken };
 

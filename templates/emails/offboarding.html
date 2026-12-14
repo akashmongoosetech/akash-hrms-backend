@@ -1,0 +1,24 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  Your offboarding process has been initiated at <strong>SoSapient Inc.</strong> Please review the following important information:
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #dc3545; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #dc3545;">📋 Offboarding Details</h3>
+  <p style="margin: 5px 0;"><strong>Employee ID:</strong> {{employeeCode}}</p>
+  <p style="margin: 5px 0;"><strong>Name:</strong> {{employeeName}}</p>
+  <p style="margin: 5px 0;"><strong>Last Working Day:</strong> {{lastWorkingDay}}</p>
+  <p style="margin: 5px 0;"><strong>Notice Period:</strong> {{noticePeriod}} days</p>
+  <p style="margin: 5px 0;"><strong>HR Contact:</strong> {{hrContact}}</p>
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;"><strong>Required Actions:</strong></p>
+<ul style="font-size: 15px; line-height: 1.7; color: #555;">
+  {{#each tasks}}
+  <li>{{this}}</li>
+  {{/each}}
+</ul>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Please complete all the required tasks before your last working day. Contact HR for any assistance.
+</p>

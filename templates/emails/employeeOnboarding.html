@@ -1,0 +1,32 @@
+<p style="font-size: 16px; line-height: 1.6;">Dear <strong>{{userName}}</strong>,</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  Your onboarding at <strong>SoSapient Inc.</strong> has been initiated. Please review the following important information:
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #007bff; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #007bff;">📋 Onboarding Information</h3>
+  <p style="margin: 5px 0;"><strong>Employee ID:</strong> {{employeeCode}}</p>
+  <p style="margin: 5px 0;"><strong>Name:</strong> {{userName}}</p>
+  <p style="margin: 5px 0;"><strong>Designation:</strong> {{designation}}</p>
+  <p style="margin: 5px 0;"><strong>Department:</strong> {{department}}</p>
+  <p style="margin: 5px 0;"><strong>Joining Date:</strong> {{joiningDate}}</p>
+  <p style="margin: 5px 0;"><strong>Reporting Manager:</strong> {{reportingManager}}</p>
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;"><strong>Required Documents:</strong></p>
+<ul style="font-size: 15px; line-height: 1.7; color: #555;">
+  {{#each documents}}
+  <li>{{this}}</li>
+  {{/each}}
+</ul>
+
+<p style="font-size: 16px; line-height: 1.6;"><strong>Important Dates:</strong></p>
+<ul style="font-size: 15px; line-height: 1.7; color: #555;">
+  {{#each importantDates}}
+  <li>{{this}}</li>
+  {{/each}}
+</ul>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Please log in to the HRMS portal to complete your onboarding tasks and upload the required documents.
+</p>

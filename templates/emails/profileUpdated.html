@@ -1,0 +1,15 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  Your profile has been updated by <strong>{{updatedBy}}</strong>. Here are the changes made:
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #007bff; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #007bff;">📋 Profile Changes</h3>
+  {{#each changes}}
+  <p style="margin: 8px 0;"><strong>{{field}}:</strong> {{oldValue}} → {{newValue}}</p>
+  {{/each}}
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  If you did not authorize these changes, please contact HR immediately.
+</p>

@@ -1,0 +1,20 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  Great news! Your leave application has been <strong>approved</strong> by <strong>{{approverName}}</strong>.
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #28a745; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #28a745;">✅ Leave Approved</h3>
+  <p style="margin: 5px 0;"><strong>Leave Type:</strong> {{leaveType}}</p>
+  <p style="margin: 5px 0;"><strong>From:</strong> {{startDate}}</p>
+  <p style="margin: 5px 0;"><strong>To:</strong> {{endDate}}</p>
+  <p style="margin: 5px 0;"><strong>Days Approved:</strong> {{daysRequested}}</p>
+  <p style="margin: 5px 0;"><strong>Approved By:</strong> {{approverName}}</p>
+  {{#if comments}}
+  <p style="margin: 5px 0;"><strong>Comments:</strong> {{comments}}</p>
+  {{/if}}
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Your leave balance has been updated accordingly. Enjoy your time off!
+</p>

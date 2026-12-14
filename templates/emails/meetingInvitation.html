@@ -1,0 +1,28 @@
+<p style="font-size: 16px; line-height: 1.6;">Hi {{employeeName}},</p>
+<p style="font-size: 16px; line-height: 1.6;">
+  You have been invited to a meeting by <strong>{{organizerName}}</strong>.
+</p>
+
+<div style="background-color: #f8fafc; border-left: 5px solid #6f42c1; padding: 20px; border-radius: 6px; margin: 25px 0;">
+  <h3 style="margin-top: 0; color: #6f42c1;">📅 Meeting Invitation</h3>
+  <p style="margin: 5px 0;"><strong>Title:</strong> {{meetingTitle}}</p>
+  {{#if description}}
+  <p style="margin: 5px 0;"><strong>Description:</strong> {{description}}</p>
+  {{/if}}
+  <p style="margin: 5px 0;"><strong>Date:</strong> {{meetingDate}}</p>
+  <p style="margin: 5px 0;"><strong>Time:</strong> {{meetingTime}}</p>
+  {{#if duration}}
+  <p style="margin: 5px 0;"><strong>Duration:</strong> {{duration}} minutes</p>
+  {{/if}}
+  {{#if location}}
+  <p style="margin: 5px 0;"><strong>Location:</strong> {{location}}</p>
+  {{/if}}
+  {{#if meetingLink}}
+  <p style="margin: 5px 0;"><strong>Meeting Link:</strong> <a href="{{meetingLink}}">{{meetingLink}}</a></p>
+  {{/if}}
+  <p style="margin: 5px 0;"><strong>Organizer:</strong> {{organizerName}}</p>
+</div>
+
+<p style="font-size: 16px; line-height: 1.6;">
+  Please confirm your attendance.
+</p>
