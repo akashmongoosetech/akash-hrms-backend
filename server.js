@@ -336,6 +336,7 @@ app.use('/api/attendance-regularization', require('./routes/attendanceRegulariza
 app.use('/api/shifts', require('./routes/shifts'));
 app.use('/api/audit-logs', require('./routes/auditLogs'));
 app.use('/api/webhooks', require('./routes/webhooks'));
+app.use('/api/meetings', require('./routes/meetings'));
 
 // Liveness/readiness probe. Returns 503 while the database is unreachable so a
 // bad MONGO_URI or a missing Atlas allowlist entry is visible from a browser
@@ -994,6 +995,1316 @@ io.on('connection', (socket) => {
         console.error('Error cleaning up call after disconnect:', err.message);
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Meeting Socket.IO namespace and events
+// ---------------------------------------------------------------------------
+const Meeting = require('./models/Meeting');
+const MeetingParticipant = require('./models/MeetingParticipant');
+const MeetingMessage = require('./models/MeetingMessage');
+const MeetingActivity = require('./models/MeetingActivity');
+
+const meetingRooms = new Map();
+
+// Live-socket tracking + disconnect grace period. A transport disconnect
+// (network blip, socket replaced during the waiting-room -> room transition,
+// second tab closing) must NOT immediately mark the participant as left:
+// that permanently rejects their next handshake. Explicit leaves finalize
+// immediately; disconnects get a grace window to reconnect first.
+const liveMeetingSockets = new Map();
+const leftGraceTimers = new Map();
+const LEFT_GRACE_MS = 30000;
+
+const trackLiveSocket = (participantId, socketId) => {
+  const key = String(participantId);
+  clearTimeout(leftGraceTimers.get(key));
+  leftGraceTimers.delete(key);
+  if (!liveMeetingSockets.has(key)) liveMeetingSockets.set(key, new Set());
+  liveMeetingSockets.get(key).add(socketId);
+};
+
+const untrackLiveSocket = (participantId, socketId) => {
+  const key = String(participantId);
+  const set = liveMeetingSockets.get(key);
+  if (set) {
+    set.delete(socketId);
+    if (!set.size) liveMeetingSockets.delete(key);
+  }
+};
+
+const finalizeParticipantLeft = async (participant, meeting, displayName, reason = 'leave') => {
+  if (!participant || participant.leftAt) return;
+  const room = getMeetingRoom(String(meeting._id));
+  participant.leftAt = new Date();
+  participant.leaveReason = reason === 'disconnect' ? 'disconnect' : 'leave';
+  const joinedAt = participant.joinedAt || participant.leftAt;
+  participant.duration = Math.max(0, Math.round((participant.leftAt - joinedAt) / 1000));
+  participant.connectionState = 'disconnected';
+  participant.raisedHand = false;
+  await participant.save();
+
+  if (room.screenSharer === String(participant._id)) {
+    room.screenSharer = null;
+    io.of('/meeting').to(`meeting:${meeting._id}`).emit('meeting:screen-share:stopped', {
+      participantId: participant._id,
+    });
+  }
+
+  await MeetingActivity.logActivity({
+    meetingId: meeting._id,
+    actorId: participant._id,
+    actorName: displayName,
+    actorType: participant.participantType,
+    action: 'participant_left',
+    metadata: { duration: participant.duration, reason },
+  });
+
+  io.of('/meeting').to(`meeting:${meeting._id}`).emit('meeting:participant-left', {
+    participantId: participant._id,
+    participantType: participant.participantType,
+    displayName,
+  });
+
+  if (participant.participantType === 'host' && meeting.status === 'live') {
+    const remaining = Array.from(room.participants.values());
+    if (remaining.length > 0) {
+      const registered = remaining.filter(p => p.userId);
+      const pool = registered.length ? registered : remaining;
+      const nextHost = pool.find(p => p.participantType === 'cohost') || pool[0];
+      await MeetingParticipant.findByIdAndUpdate(nextHost._id, { participantType: 'host' });
+      // Demote the departed host so a later reconnect revival cannot create
+      // a dual-host state.
+      participant.participantType = 'cohost';
+      await participant.save();
+      if (nextHost.userId) {
+        meeting.hostId = nextHost.userId;
+        await meeting.save();
+      }
+      io.of('/meeting').to(`meeting:${meeting._id}`).emit('meeting:host-changed', {
+        newHostId: nextHost._id,
+        newHostName: nextHost.displayName,
+        previousHostId: participant._id,
+      });
+    } else {
+      meeting.status = 'ended';
+      meeting.endedAt = new Date();
+      if (meeting.startedAt) {
+        meeting.duration = Math.round((meeting.endedAt - meeting.startedAt) / 1000);
+      }
+      await meeting.save();
+      io.of('/meeting').to(`meeting:${meeting._id}`).emit('meeting:ended', {
+        reason: 'host_left_no_participants',
+        endedAt: meeting.endedAt,
+        duration: meeting.duration,
+      });
+    }
+  }
+};
+
+const scheduleGraceLeft = (participantId, meetingId) => {
+  const key = String(participantId);
+  clearTimeout(leftGraceTimers.get(key));
+  const timer = setTimeout(async () => {
+    leftGraceTimers.delete(key);
+    if (liveMeetingSockets.has(key)) return;
+    try {
+      const fresh = await MeetingParticipant.findById(participantId).populate('userId', 'firstName lastName');
+      if (!fresh || fresh.leftAt) return;
+      const mtg = await Meeting.findById(meetingId);
+      if (!mtg) return;
+      const room = getMeetingRoom(String(mtg._id));
+      for (const [sid, p] of room.participants) {
+        if (String(p._id) === key) room.participants.delete(sid);
+      }
+      const populatedUser = fresh.userId && typeof fresh.userId === 'object' ? fresh.userId : null;
+      const displayName = populatedUser ? `${populatedUser.firstName} ${populatedUser.lastName}` : fresh.guestName;
+      await finalizeParticipantLeft(fresh, mtg, displayName, 'disconnect');
+    } catch (err) {
+      console.error('Grace left finalization failed:', err);
+    }
+  }, LEFT_GRACE_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  leftGraceTimers.set(key, timer);
+};
+
+const verifyMeetingToken = async (meetingId, token, participantId) => {
+  try {
+    let meeting = null;
+    if (/^[a-fA-F0-9]{24}$/.test(String(meetingId))) {
+      meeting = await Meeting.findById(meetingId);
+    }
+    if (!meeting) {
+      meeting = await Meeting.findOne({ meetingId: String(meetingId).toUpperCase() });
+    }
+    if (!meeting) return { valid: false, reason: 'Meeting not found' };
+
+    // participantTokenHash is select:false — must opt in explicitly.
+    const participant = await MeetingParticipant.findById(participantId)
+      .populate('userId', 'firstName lastName photo')
+      .select('+participantTokenHash');
+    if (!participant || !participant.verifyParticipantToken(token)) {
+      return { valid: false, reason: 'Invalid participant token' };
+    }
+
+    if (participant.meetingId.toString() !== meeting._id.toString()) {
+      return { valid: false, reason: 'Participant not in this meeting' };
+    }
+
+    if (participant.leftAt && participant.leaveReason !== 'disconnect') {
+      return { valid: false, reason: 'Participant has left the meeting' };
+    }
+
+    return { valid: true, meeting, participant };
+  } catch (error) {
+    console.error('Meeting token verification error:', error);
+    return { valid: false, reason: 'Verification failed' };
+  }
+};
+
+const getMeetingRoom = (meetingId) => {
+  if (!meetingRooms.has(meetingId)) {
+    meetingRooms.set(meetingId, {
+      participants: new Map(),
+      screenSharer: null,
+      locked: false,
+    });
+  }
+  return meetingRooms.get(meetingId);
+};
+
+io.of('/meeting').use(async (socket, next) => {
+  try {
+    const { meetingId, participantToken, participantId } = socket.handshake.auth;
+    if (!meetingId || !participantToken || !participantId) {
+      return next(new Error('Missing meeting credentials'));
+    }
+
+    const result = await verifyMeetingToken(meetingId, participantToken, participantId);
+    if (!result.valid) {
+      console.error(`[/meeting auth] rejected meeting=${meetingId} participant=${participantId}: ${result.reason}`);
+      return next(new Error(result.reason));
+    }
+
+    socket.meeting = result.meeting;
+    socket.participant = result.participant;
+    socket.participantId = participantId;
+    next();
+  } catch (error) {
+    console.error('[/meeting auth] failed:', error.message);
+    next(new Error('Authentication failed'));
+  }
+});
+
+io.of('/meeting').on('connection', (socket) => {
+  const { meeting, participant, participantId } = socket;
+  const meetingId = String(meeting._id);
+  const room = getMeetingRoom(meetingId);
+
+  trackLiveSocket(participantId, socket.id);
+  // Revive a grace-finalized (disconnect) participant on reconnect.
+  if (participant.leftAt && participant.leaveReason === 'disconnect') {
+    participant.leftAt = null;
+    participant.leaveReason = null;
+    participant.connectionState = 'connecting';
+    participant.save().catch(() => {});
+  }
+  socket.join(`participant:${participantId}`);
+
+  const populatedUser = participant.userId && typeof participant.userId === 'object' ? participant.userId : null;
+  const displayName = populatedUser ? `${populatedUser.firstName} ${populatedUser.lastName}` : participant.guestName;
+  const admitted = !!participant.joinedAt;
+
+  if (admitted) {
+    socket.join(`meeting:${meetingId}`);
+    room.participants.set(socket.id, {
+      ...participant.toObject(),
+      userId: populatedUser?._id || participant.userId,
+      displayName,
+      socketId: socket.id,
+    });
+  }
+
+  console.log(`Participant ${participantId} (${participant.participantType}) joined meeting ${meetingId}`);
+
+  const participantData = {
+    participantId: participant._id,
+    _id: participant._id,
+    userId: populatedUser?._id || participant.userId,
+    guestName: participant.guestName,
+    participantType: participant.participantType,
+    microphoneState: participant.microphoneState,
+    cameraState: participant.cameraState,
+    screenShareState: participant.screenShareState,
+    raisedHand: !!participant.raisedHand,
+    connectionState: 'connected',
+    displayName,
+    photo: populatedUser?.photo || null,
+    settings: participant.settings,
+  };
+
+  if (!admitted) {
+    // Waiting-room participants are not in the meeting room yet: the host is
+    // notified so they can admit/reject, and the waiter only hears their own
+    // admission result on their participant room.
+    socket.to(`meeting:${meetingId}`).emit('meeting:participant-waiting', participantData);
+    socket.emit('meeting:waiting', { meetingId: meeting.meetingId, title: meeting.title });
+    socket.on('meeting:leave', async () => {
+      untrackLiveSocket(participantId, socket.id);
+      clearTimeout(leftGraceTimers.get(String(participantId)));
+      leftGraceTimers.delete(String(participantId));
+      await finalizeParticipantLeft(participant, meeting, displayName, 'leave');
+    });
+    socket.on('disconnect', async () => {
+      untrackLiveSocket(participantId, socket.id);
+      if (!liveMeetingSockets.has(String(participantId))) {
+        scheduleGraceLeft(participantId, meetingId);
+      }
+    });
+    return;
+  }
+
+  socket.to(`meeting:${meetingId}`).emit('meeting:participant-joined', participantData);
+
+  socket.emit('meeting:joined', {
+    meetingId: meeting.meetingId,
+    title: meeting.title,
+    status: meeting.status,
+    settings: meeting.settings,
+    participant: participantData,
+    participants: Array.from(room.participants.values())
+      .filter(p => p._id.toString() !== participantId)
+      .map(p => ({
+        participantId: p._id,
+        userId: p.userId,
+        guestName: p.guestName,
+        participantType: p.participantType,
+        microphoneState: p.microphoneState,
+        cameraState: p.cameraState,
+        screenShareState: p.screenShareState,
+        raisedHand: !!p.raisedHand,
+        connectionState: 'connected',
+        displayName: p.displayName || p.guestName,
+        photo: p.photo || null,
+        settings: p.settings,
+      })),
+  });
+
+  socket.on('meeting:toggle-audio', async (payload = {}) => {
+    const { enabled } = payload;
+    if (enabled && !participant.settings.canUnmuteSelf && participant.participantType !== 'host' && participant.participantType !== 'cohost') {
+      const fresh = await MeetingParticipant.findById(participantId).select('settings');
+      if (!fresh?.settings?.canUnmuteSelf) {
+        return socket.emit('meeting:error', { code: 'unmute_denied', message: 'You are not allowed to unmute yourself' });
+      }
+      participant.settings = fresh.settings;
+    }
+    participant.microphoneState = enabled ?? !participant.microphoneState;
+    await participant.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: participant.participantType,
+      action: participant.microphoneState ? 'participant_unmuted' : 'participant_muted',
+    });
+
+    socket.to(`meeting:${meetingId}`).emit('meeting:participant-audio-changed', {
+      participantId,
+      microphoneState: participant.microphoneState,
+    });
+  });
+
+  socket.on('meeting:toggle-video', async (payload = {}) => {
+    const { enabled } = payload;
+    if (enabled && !participant.settings.canPublishCamera) {
+      const fresh = await MeetingParticipant.findById(participantId).select('settings');
+      if (!fresh?.settings?.canPublishCamera) {
+        return socket.emit('meeting:error', { code: 'camera_denied', message: 'You are not allowed to publish video' });
+      }
+      participant.settings = fresh.settings;
+    }
+    participant.cameraState = enabled ?? !participant.cameraState;
+    await participant.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: participant.participantType,
+      action: participant.cameraState ? 'participant_camera_enabled' : 'participant_camera_disabled',
+    });
+
+    socket.to(`meeting:${meetingId}`).emit('meeting:participant-video-changed', {
+      participantId,
+      cameraState: participant.cameraState,
+    });
+  });
+
+  socket.on('meeting:screen-share:start', async () => {
+    if (room.screenSharer && room.screenSharer !== participantId) {
+      return socket.emit('meeting:error', { code: 'screen_share_busy', message: 'Another participant is already sharing their screen' });
+    }
+
+    const freshShareSettings = await MeetingParticipant.findById(participantId).select('settings').lean();
+    if (!(freshShareSettings?.settings || participant.settings).canShareScreen) {
+      return socket.emit('meeting:error', { code: 'screen_share_denied', message: 'Screen sharing is not allowed for you' });
+    }
+
+    participant.screenShareState = true;
+    room.screenSharer = participantId;
+    await participant.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: participant.participantType,
+      action: 'participant_screen_share_started',
+    });
+
+    socket.to(`meeting:${meetingId}`).emit('meeting:screen-share:started', {
+      participantId,
+      displayName: participantData.displayName,
+      participantType: participant.participantType,
+    });
+  });
+
+  socket.on('meeting:screen-share:stop', async () => {
+    if (room.screenSharer !== participantId) return;
+
+    participant.screenShareState = false;
+    room.screenSharer = null;
+    await participant.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: participant.participantType,
+      action: 'participant_screen_share_stopped',
+    });
+
+    socket.to(`meeting:${meetingId}`).emit('meeting:screen-share:stopped', {
+      participantId,
+    });
+  });
+
+  socket.on('meeting:chat:send', async (payload = {}) => {
+    const { message } = payload;
+    const messageType = ['text', 'file'].includes(payload.messageType) ? payload.messageType : 'text';
+    if (!message || !message.trim()) return;
+
+    const freshChatSettings = await MeetingParticipant.findById(participantId).select('settings').lean();
+    if (!(freshChatSettings?.settings || participant.settings).canSendChat) {
+      return socket.emit('meeting:error', { code: 'chat_denied', message: 'You are not allowed to send messages' });
+    }
+
+    const chatMessage = new MeetingMessage({
+      meetingId: meeting._id,
+      participantId,
+      senderName: participantData.displayName,
+      senderType: participant.participantType,
+      message: message.trim(),
+      messageType,
+    });
+    await chatMessage.save();
+
+    const messageData = {
+      _id: chatMessage._id,
+      participantId,
+      senderName: participantData.displayName,
+      senderType: participant.participantType,
+      message: chatMessage.message,
+      messageType: chatMessage.messageType,
+      createdAt: chatMessage.createdAt,
+    };
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:chat:message', messageData);
+  });
+
+  socket.on('meeting:chat:reaction', async (payload = {}) => {
+    const { messageId, emoji } = payload;
+    if (!messageId || !emoji) return;
+
+    const chatMessage = await MeetingMessage.findById(messageId);
+    if (!chatMessage || chatMessage.meetingId.toString() !== meetingId) return;
+
+    const existingReaction = chatMessage.reactions.find(
+      r => r.participantId.toString() === participantId && r.emoji === emoji
+    );
+
+    if (existingReaction) {
+      chatMessage.reactions = chatMessage.reactions.filter(
+        r => !(r.participantId.toString() === participantId && r.emoji === emoji)
+      );
+    } else {
+      chatMessage.reactions.push({
+        emoji,
+        participantId,
+        participantName: participantData.displayName,
+      });
+    }
+
+    await chatMessage.save();
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:chat:reaction', {
+      messageId,
+      reactions: chatMessage.reactions,
+    });
+  });
+
+  socket.on('meeting:leave', async () => {
+    room.participants.delete(socket.id);
+    untrackLiveSocket(participantId, socket.id);
+    clearTimeout(leftGraceTimers.get(String(participantId)));
+    leftGraceTimers.delete(String(participantId));
+    await finalizeParticipantLeft(participant, meeting, participantData.displayName, 'leave');
+  });
+
+  socket.on('meeting:moderate', async (payload = {}) => {
+    const { targetParticipantId, action } = payload;
+    if (!targetParticipantId || !action) return;
+
+    if (!['host', 'cohost'].includes(participant.participantType)) {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only host or co-host can moderate' });
+    }
+
+    const targetSocket = Array.from(room.participants.entries()).find(([, p]) => p._id.toString() === targetParticipantId);
+
+    let target = targetSocket?.[1];
+    if (!target) {
+      // Fallback: target's socket may be mid-replacement (not in the room
+      // map yet). Moderate from the database instead of silently no-oping.
+      const doc0 = await MeetingParticipant.findById(targetParticipantId).populate('userId', 'firstName lastName');
+      if (!doc0 || doc0.meetingId.toString() !== meetingId || doc0.leftAt) return;
+      const populatedUser = doc0.userId && typeof doc0.userId === 'object' ? doc0.userId : null;
+      target = {
+        _id: doc0._id,
+        userId: populatedUser?._id || doc0.userId,
+        guestName: doc0.guestName,
+        participantType: doc0.participantType,
+        displayName: populatedUser ? `${populatedUser.firstName} ${populatedUser.lastName}` : doc0.guestName,
+      };
+    }
+
+    if (target.participantType === 'host') {
+      return socket.emit('meeting:error', { code: 'cannot_moderate_host', message: 'Cannot moderate the host' });
+    }
+
+    if (target.participantType === 'cohost' && participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only host can moderate co-hosts' });
+    }
+
+    const targetDoc = await MeetingParticipant.findById(targetParticipantId);
+    if (!targetDoc) return;
+
+    let moderationAction = '';
+    switch (action) {
+      case 'mute':
+        targetDoc.microphoneState = false;
+        targetDoc.settings.canUnmuteSelf = false;
+        moderationAction = 'participant_muted';
+        break;
+      case 'unmute':
+        targetDoc.microphoneState = true;
+        targetDoc.settings.canUnmuteSelf = true;
+        moderationAction = 'participant_unmuted';
+        break;
+      case 'disable_camera':
+        targetDoc.cameraState = false;
+        targetDoc.settings.canPublishCamera = false;
+        moderationAction = 'participant_camera_disabled';
+        break;
+      case 'enable_camera':
+        targetDoc.cameraState = true;
+        targetDoc.settings.canPublishCamera = true;
+        moderationAction = 'participant_camera_enabled';
+        break;
+      case 'remove':
+        targetDoc.leftAt = new Date();
+        targetDoc.connectionState = 'disconnected';
+        moderationAction = 'participant_removed';
+        break;
+      default:
+        return socket.emit('meeting:error', { code: 'invalid_action', message: 'Invalid moderation action' });
+    }
+
+    await targetDoc.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: participant.participantType,
+      action: moderationAction,
+      targetParticipantId: targetDoc._id,
+      targetName: target.displayName,
+    });
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:participant-moderated', {
+      participantId: targetParticipantId,
+      action,
+      microphoneState: targetDoc.microphoneState,
+      cameraState: targetDoc.cameraState,
+      displayName: target.displayName,
+    });
+
+    io.of('/meeting').to(`participant:${targetParticipantId}`).emit('meeting:moderated', { action });
+  });
+
+  socket.on('meeting:transfer-host', async (payload = {}) => {
+    const { targetParticipantId } = payload;
+    if (!targetParticipantId) return;
+
+    if (participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only the host can transfer host role' });
+    }
+
+    const targetSocket = Array.from(room.participants.entries()).find(([, p]) => p._id.toString() === targetParticipantId);
+    if (!targetSocket) return;
+    const target = targetSocket[1];
+
+    if (target.participantType === 'host') {
+      return socket.emit('meeting:error', { code: 'already_host', message: 'Participant is already host' });
+    }
+
+    participant.participantType = 'cohost';
+    await MeetingParticipant.findByIdAndUpdate(participantId, { participantType: 'cohost' });
+
+    target.participantType = 'host';
+    await MeetingParticipant.findByIdAndUpdate(targetParticipantId, { participantType: 'host' });
+
+    meeting.hostId = target.userId || target._id;
+    await meeting.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: 'host',
+      action: 'host_transferred',
+      targetParticipantId: target._id,
+      targetName: target.displayName,
+    });
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:host-changed', {
+      newHostId: target._id,
+      newHostName: target.displayName,
+      previousHostId: participantId,
+    });
+  });
+
+  socket.on('meeting:cohost', async (payload = {}) => {
+    const { targetParticipantId, action } = payload;
+    if (!targetParticipantId || !action) return;
+
+    if (participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only the host can manage co-hosts' });
+    }
+
+    const targetSocket = Array.from(room.participants.entries()).find(([, p]) => p._id.toString() === targetParticipantId);
+    if (!targetSocket) return;
+    const target = targetSocket[1];
+
+    if (target.participantType === 'host') {
+      return socket.emit('meeting:error', { code: 'cannot_change_host', message: 'Cannot change host role' });
+    }
+
+    const targetDoc = await MeetingParticipant.findById(targetParticipantId);
+    if (!targetDoc) return;
+
+    if (action === 'promote') {
+      if (target.participantType === 'cohost') {
+        return socket.emit('meeting:error', { code: 'already_cohost', message: 'Participant is already a co-host' });
+      }
+      targetDoc.participantType = 'cohost';
+      target.participantType = 'cohost';
+    } else if (action === 'demote') {
+      if (target.participantType !== 'cohost') {
+        return socket.emit('meeting:error', { code: 'not_cohost', message: 'Participant is not a co-host' });
+      }
+      targetDoc.participantType = 'participant';
+      target.participantType = 'participant';
+    } else {
+      return socket.emit('meeting:error', { code: 'invalid_action', message: 'Invalid action' });
+    }
+
+    await targetDoc.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: 'host',
+      action: action === 'promote' ? 'cohost_promoted' : 'cohost_demoted',
+      targetParticipantId: targetDoc._id,
+      targetName: target.displayName,
+    });
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:cohost-changed', {
+      participantId: targetParticipantId,
+      participantType: targetDoc.participantType,
+      displayName: target.displayName,
+    });
+  });
+
+  socket.on('meeting:lock', async (payload = {}) => {
+    const { lock } = payload;
+    if (typeof lock !== 'boolean') return;
+
+    if (participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only the host can lock/unlock the meeting' });
+    }
+
+    meeting.settings.lockMeeting = lock;
+    await meeting.save();
+
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: 'host',
+      action: lock ? 'meeting_locked' : 'meeting_unlocked',
+    });
+
+    io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:locked', { locked: lock });
+    room.locked = lock;
+  });
+
+  socket.on('meeting:settings:update', async (payload = {}) => {
+    if (participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only the host can update settings' });
+    }
+
+    const allowedSettings = [
+      'allowGuests', 'waitingRoom', 'allowChat', 'allowScreenShare',
+      'allowSelfUnmute', 'allowCameraPublish', 'lockMeeting', 'joinBeforeHost',
+      'muteOnEntry', 'videoOnEntry', 'recordingEnabled', 'maxParticipants'
+    ];
+
+    const updates = {};
+    allowedSettings.forEach(key => {
+      if (payload[key] !== undefined) updates[`settings.${key}`] = payload[key];
+    });
+
+    if (Object.keys(updates).length > 0) {
+      await Meeting.findByIdAndUpdate(meeting._id, { $set: updates });
+      const updatedMeeting = await Meeting.findById(meeting._id);
+
+      await MeetingActivity.logActivity({
+        meetingId: meeting._id,
+        actorId: participantId,
+        actorName: participantData.displayName,
+        actorType: 'host',
+        action: 'settings_changed',
+        metadata: { updatedFields: Object.keys(payload) },
+      });
+
+      io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:settings:updated', {
+        settings: updatedMeeting.settings,
+      });
+    }
+  });
+
+  socket.on('meeting:raise-hand', async (payload = {}) => {
+    const raised = !!payload.raised;
+    participant.raisedHand = raised;
+    await participant.save();
+    const entry = room.participants.get(socket.id);
+    if (entry) entry.raisedHand = raised;
+    socket.to(`meeting:${meetingId}`).emit('meeting:participant-hand', {
+      participantId,
+      raisedHand: raised,
+      displayName: participantData.displayName,
+    });
+  });
+
+  socket.on('meeting:mute-all', async () => {
+    if (participant.participantType !== 'host') {
+      return socket.emit('meeting:error', { code: 'unauthorized', message: 'Only the host can mute all participants' });
+    }
+    for (const [sid, p] of room.participants) {
+      if (String(p._id) === String(participantId)) continue;
+      const doc = await MeetingParticipant.findById(p._id);
+      if (!doc || doc.leftAt) continue;
+      doc.microphoneState = false;
+      doc.settings.canUnmuteSelf = false;
+      await doc.save();
+      p.microphoneState = false;
+      io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:participant-moderated', {
+        participantId: p._id,
+        action: 'mute',
+        microphoneState: false,
+        cameraState: doc.cameraState,
+        displayName: p.displayName || doc.guestName,
+      });
+      io.of('/meeting').to(`participant:${p._id}`).emit('meeting:moderated', { action: 'mute' });
+    }
+    await MeetingActivity.logActivity({
+      meetingId: meeting._id,
+      actorId: participantId,
+      actorName: participantData.displayName,
+      actorType: 'host',
+      action: 'participant_muted',
+      metadata: { scope: 'all' },
+    });
+  });
+
+  socket.on('meeting:reaction', async (payload = {}) => {
+    const allowed = ['👍', '❤️', '😂', '😮', '👏', '🎉'];
+    const emoji = allowed.includes(payload.emoji) ? payload.emoji : null;
+    if (!emoji) return;
+    socket.to(`meeting:${meetingId}`).emit('meeting:reaction', {
+      participantId,
+      displayName: participantData.displayName,
+      emoji,
+    });
+  });
+
+  socket.on('disconnect', async () => {
+    room.participants.delete(socket.id);
+    untrackLiveSocket(participantId, socket.id);
+
+    if (room.screenSharer === participantId) {
+      room.screenSharer = null;
+      io.of('/meeting').to(`meeting:${meetingId}`).emit('meeting:screen-share:stopped', { participantId });
+    }
+
+    // Another tab/socket for the same participant may still be live; and a
+    // reconnect within the grace window (fresh socket, same participant)
+    // cancels the pending left-marking entirely.
+    if (!liveMeetingSockets.has(String(participantId))) {
+      scheduleGraceLeft(participantId, meetingId);
+    }
+
+    console.log(`Participant ${participantId} disconnected from meeting ${meetingId}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Mediasoup SFU for multi-participant meetings
+// ---------------------------------------------------------------------------
+const mediasoup = require('mediasoup');
+const os = require('os');
+
+// ICE candidate addressing: when listenIp is 0.0.0.0 and announcedIp is
+// unset, mediasoup advertises 0.0.0.0 candidates that browsers cannot route
+// to — media transports then never connect (local preview works, remote
+// participants receive nothing). Default the announced IP to the machine's
+// primary LAN IPv4 (overridable via MEDIASOUP_ANNOUNCED_IP for deployments).
+const getDefaultAnnouncedIp = () => {
+  const ifaces = os.networkInterfaces();
+  for (const list of Object.values(ifaces)) {
+    for (const info of list || []) {
+      if (info.family === 'IPv4' && !info.internal) return info.address;
+    }
+  }
+  return '127.0.0.1';
+};
+const mediasoupListenIp = process.env.MEDIASOUP_LISTEN_IP || '0.0.0.0';
+const mediasoupAnnouncedIp =
+  process.env.MEDIASOUP_ANNOUNCED_IP ||
+  (mediasoupListenIp === '0.0.0.0' ? getDefaultAnnouncedIp() : mediasoupListenIp);
+
+const mediasoupWorkers = new Map();
+const meetingRouters = new Map();
+const meetingProducerTransports = new Map();
+const meetingConsumerTransports = new Map();
+const meetingProducers = new Map();
+const meetingConsumers = new Map();
+
+const createMediasoupWorker = async () => {
+  const worker = await mediasoup.createWorker({
+    logLevel: 'warn',
+    logTags: ['info', 'ice', 'dtls', 'rtp', 'srtp', 'rtcp'],
+    rtcMinPort: process.env.MEDIASOUP_MIN_PORT ? parseInt(process.env.MEDIASOUP_MIN_PORT) : 40000,
+    rtcMaxPort: process.env.MEDIASOUP_MAX_PORT ? parseInt(process.env.MEDIASOUP_MAX_PORT) : 49999,
+  });
+
+  worker.on('died', async () => {
+    console.error('Mediasoup worker died, restarting...');
+    mediasoupWorkers.delete(worker.pid);
+    const replacement = await createMediasoupWorker();
+    mediasoupWorkers.set(replacement.pid, replacement);
+  });
+
+  return worker;
+};
+
+const getOrCreateWorker = async () => {
+  for (const [pid, worker] of mediasoupWorkers) {
+    if (worker && !worker.closed) return worker;
+    mediasoupWorkers.delete(pid);
+  }
+  const worker = await createMediasoupWorker();
+  mediasoupWorkers.set(worker.pid, worker);
+  return worker;
+};
+
+const getOrCreateRouter = async (meetingId) => {
+  const existing = meetingRouters.get(meetingId);
+  if (existing && !existing.closed) {
+    return existing;
+  }
+  if (existing) meetingRouters.delete(meetingId);
+
+  const worker = await getOrCreateWorker();
+  const router = await worker.createRouter({
+    mediaCodecs: [
+      {
+        kind: 'audio',
+        mimeType: 'audio/opus',
+        clockRate: 48000,
+        channels: 2,
+      },
+      {
+        kind: 'video',
+        mimeType: 'video/VP8',
+        clockRate: 90000,
+        parameters: {
+          'x-google-start-bitrate': 1000,
+        },
+      },
+      {
+        kind: 'video',
+        mimeType: 'video/VP9',
+        clockRate: 90000,
+        parameters: {
+          'profile-id': 2,
+          'x-google-start-bitrate': 1000,
+        },
+      },
+      {
+        kind: 'video',
+        mimeType: 'video/h264',
+        clockRate: 90000,
+        parameters: {
+          'packetization-mode': 1,
+          'profile-level-id': '42e01f',
+          'level-asymmetry-allowed': 1,
+          'x-google-start-bitrate': 1000,
+        },
+      },
+    ],
+  });
+
+  meetingRouters.set(meetingId, router);
+  return router;
+};
+
+const getMeetingProducerTransports = (meetingId) => {
+  if (!meetingProducerTransports.has(meetingId)) {
+    meetingProducerTransports.set(meetingId, new Map());
+  }
+  return meetingProducerTransports.get(meetingId);
+};
+
+const getMeetingConsumerTransports = (meetingId) => {
+  if (!meetingConsumerTransports.has(meetingId)) {
+    meetingConsumerTransports.set(meetingId, new Map());
+  }
+  return meetingConsumerTransports.get(meetingId);
+};
+
+const getMeetingProducers = (meetingId) => {
+  if (!meetingProducers.has(meetingId)) {
+    meetingProducers.set(meetingId, new Map());
+  }
+  return meetingProducers.get(meetingId);
+};
+
+const getMeetingConsumers = (meetingId) => {
+  if (!meetingConsumers.has(meetingId)) {
+    meetingConsumers.set(meetingId, new Map());
+  }
+  return meetingConsumers.get(meetingId);
+};
+
+const cleanupMeeting = (meetingId) => {
+  const router = meetingRouters.get(meetingId);
+  if (router) {
+    router.close();
+    meetingRouters.delete(meetingId);
+  }
+
+  const producerTransports = meetingProducerTransports.get(meetingId);
+  if (producerTransports) {
+    for (const [, transport] of producerTransports) {
+      transport.close();
+    }
+    meetingProducerTransports.delete(meetingId);
+  }
+
+  const consumerTransports = meetingConsumerTransports.get(meetingId);
+  if (consumerTransports) {
+    for (const [, transport] of consumerTransports) {
+      transport.close();
+    }
+    meetingConsumerTransports.delete(meetingId);
+  }
+
+  const producers = meetingProducers.get(meetingId);
+  if (producers) {
+    meetingProducers.delete(meetingId);
+  }
+
+  const consumers = meetingConsumers.get(meetingId);
+  if (consumers) {
+    meetingConsumers.delete(meetingId);
+  }
+};
+
+const verifyMeetingParticipant = async (meetingId, participantToken, participantId) => {
+  const MeetingParticipant = require('./models/MeetingParticipant');
+  const participant = await MeetingParticipant.findById(participantId).select('+participantTokenHash');
+  if (!participant || !participant.verifyParticipantToken(participantToken)) {
+    return { valid: false, reason: 'Invalid participant token' };
+  }
+  if (participant.meetingId.toString() !== meetingId) {
+    return { valid: false, reason: 'Participant not in this meeting' };
+  }
+  if (participant.leftAt && participant.leaveReason !== 'disconnect') {
+    return { valid: false, reason: 'Participant has left the meeting' };
+  }
+  if (!participant.joinedAt) {
+    return { valid: false, reason: 'Participant is still in the waiting room' };
+  }
+  return { valid: true, participant };
+};
+
+// Mediasoup Socket.IO namespace
+io.of('/mediasoup').use(async (socket, next) => {
+  try {
+    const { meetingId, participantToken, participantId } = socket.handshake.auth;
+    console.log(`[mediasoup auth] attempt meeting=${meetingId} participant=${participantId} transport=${socket.handshake.query?.transport || 'websocket'}`);
+    if (!meetingId || !participantToken || !participantId) {
+      return next(new Error('Missing meeting credentials'));
+    }
+
+    const result = await verifyMeetingParticipant(meetingId, participantToken, participantId);
+    if (!result.valid) {
+      console.error(`[mediasoup auth] rejected meeting=${meetingId} participant=${participantId}: ${result.reason}`);
+      return next(new Error(result.reason));
+    }
+    console.log(`[mediasoup auth] ok meeting=${meetingId} participant=${participantId}`);
+
+    socket.meetingId = meetingId;
+    socket.participantId = participantId;
+    socket.participantToken = participantToken;
+    next();
+  } catch (error) {
+    console.error('[mediasoup auth] failed:', error.message);
+    next(new Error('Authentication failed'));
+  }
+});
+
+io.of('/mediasoup').on('connection', (socket) => {
+  const { meetingId, participantId, participantToken } = socket;
+
+  console.log(`Participant ${participantId} connected to mediasoup for meeting ${meetingId}`);
+
+  socket.join(`mediasoup:${meetingId}`);
+
+  socket.on('mediasoup:getRouterRtpCapabilities', async (_, callback) => {
+    try {
+      const router = await Promise.race([
+        getOrCreateRouter(meetingId),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out creating mediasoup router')), 8000)),
+      ]);
+      callback?.({ rtpCapabilities: router.rtpCapabilities });
+    } catch (error) {
+      console.error(`mediasoup:getRouterRtpCapabilities failed for meeting ${meetingId}:`, error.message);
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:createProducerTransport', async (_, callback) => {
+    try {
+      const router = await getOrCreateRouter(meetingId);
+      const transport = await router.createWebRtcTransport({
+        listenIps: [
+          {
+            ip: mediasoupListenIp,
+            announcedIp: mediasoupAnnouncedIp,
+          },
+        ],
+        enableUdp: true,
+        enableTcp: true,
+        preferUdp: true,
+        initialAvailableOutgoingBitrate: 1000000,
+      });
+
+      const producerTransports = getMeetingProducerTransports(meetingId);
+      producerTransports.set(transport.id, transport);
+
+      transport.on('dtlsstatechange', (dtlsState) => {
+        if (dtlsState === 'closed') {
+          producerTransports.delete(transport.id);
+        }
+      });
+
+      callback?.({
+        id: transport.id,
+        iceParameters: transport.iceParameters,
+        iceCandidates: transport.iceCandidates,
+        dtlsParameters: transport.dtlsParameters,
+      });
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:connectProducerTransport', async ({ transportId, dtlsParameters }, callback) => {
+    try {
+      const producerTransports = getMeetingProducerTransports(meetingId);
+      const transport = producerTransports.get(transportId);
+      if (!transport) {
+        return callback?.({ error: 'Transport not found' });
+      }
+      await transport.connect({ dtlsParameters });
+      callback?.({});
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:produce', async ({ transportId, kind, rtpParameters, appData }, callback) => {
+    try {
+      const producerTransports = getMeetingProducerTransports(meetingId);
+      const transport = producerTransports.get(transportId);
+      if (!transport) {
+        return callback?.({ error: 'Transport not found' });
+      }
+
+      const router = await getOrCreateRouter(meetingId);
+      void router;
+      const producer = await transport.produce({
+        kind,
+        rtpParameters,
+        appData: { ...appData, participantId },
+      });
+
+      const producers = getMeetingProducers(meetingId);
+      producers.set(producer.id, { producer, participantId, kind, appData });
+
+      // Notify other participants
+      socket.to(`mediasoup:${meetingId}`).emit('mediasoup:newProducer', {
+        producerId: producer.id,
+        kind,
+        rtpCapabilities: router.rtpCapabilities,
+        participantId,
+        appData,
+      });
+
+      producer.on('transportclose', () => {
+        producers.delete(producer.id);
+        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', {
+          producerId: producer.id,
+        });
+      });
+
+      callback?.({ producerId: producer.id });
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:createConsumerTransport', async (_, callback) => {
+    try {
+      const router = await getOrCreateRouter(meetingId);
+      const transport = await router.createWebRtcTransport({
+        listenIps: [
+          {
+            ip: mediasoupListenIp,
+            announcedIp: mediasoupAnnouncedIp,
+          },
+        ],
+        enableUdp: true,
+        enableTcp: true,
+        preferUdp: true,
+        initialAvailableOutgoingBitrate: 1000000,
+      });
+
+      const consumerTransports = getMeetingConsumerTransports(meetingId);
+      consumerTransports.set(transport.id, transport);
+
+      transport.on('dtlsstatechange', (dtlsState) => {
+        if (dtlsState === 'closed') {
+          consumerTransports.delete(transport.id);
+        }
+      });
+
+      callback?.({
+        id: transport.id,
+        iceParameters: transport.iceParameters,
+        iceCandidates: transport.iceCandidates,
+        dtlsParameters: transport.dtlsParameters,
+      });
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:connectConsumerTransport', async ({ transportId, dtlsParameters }, callback) => {
+    try {
+      const consumerTransports = getMeetingConsumerTransports(meetingId);
+      const transport = consumerTransports.get(transportId);
+      if (!transport) {
+        return callback?.({ error: 'Transport not found' });
+      }
+      await transport.connect({ dtlsParameters });
+      callback?.({});
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:consume', async ({ transportId, producerId, rtpCapabilities }, callback) => {
+    try {
+      const consumerTransports = getMeetingConsumerTransports(meetingId);
+      const transport = consumerTransports.get(transportId);
+      if (!transport) {
+        return callback?.({ error: 'Transport not found' });
+      }
+
+      const router = meetingRouters.get(meetingId);
+      if (!router.canConsume({ producerId, rtpCapabilities })) {
+        return callback?.({ error: 'Cannot consume' });
+      }
+
+      const producers = getMeetingProducers(meetingId);
+      const producerData = producers.get(producerId);
+      if (!producerData) {
+        return callback?.({ error: 'Producer not found' });
+      }
+
+      const consumer = await transport.consume({
+        producerId,
+        rtpCapabilities,
+        paused: true,
+      });
+
+      const consumers = getMeetingConsumers(meetingId);
+      consumers.set(consumer.id, { consumer, participantId, producerId });
+
+      consumer.on('transportclose', () => {
+        consumers.delete(consumer.id);
+      });
+
+      callback?.({
+        id: consumer.id,
+        producerId,
+        kind: consumer.kind,
+        rtpParameters: consumer.rtpParameters,
+        type: consumer.type,
+        producerPaused: typeof consumer.producerPaused === 'function' ? consumer.producerPaused() : !!consumer.producerPaused,
+      });
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:resumeConsumer', async ({ consumerId }, callback) => {
+    try {
+      const consumers = getMeetingConsumers(meetingId);
+      const consumerData = consumers.get(consumerId);
+      if (!consumerData) {
+        return callback?.({ error: 'Consumer not found' });
+      }
+      await consumerData.consumer.resume();
+      callback?.({});
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:getProducers', async (_, callback) => {
+    try {
+      const producers = getMeetingProducers(meetingId);
+      const producerList = [];
+      for (const [, data] of producers) {
+        producerList.push({
+          id: data.producer.id,
+          kind: data.kind,
+          rtpCapabilities: meetingRouters.get(meetingId)?.rtpCapabilities || null,
+          participantId: data.participantId,
+          appData: data.appData,
+        });
+      }
+      callback?.({ producers: producerList });
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:closeProducer', async ({ producerId }, callback) => {
+    try {
+      const producers = getMeetingProducers(meetingId);
+      const producerData = producers.get(producerId);
+      if (producerData) {
+        producerData.producer.close();
+        producers.delete(producerId);
+
+        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', {
+          producerId,
+        });
+      }
+      callback?.({});
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  socket.on('mediasoup:toggleProducer', async ({ producerId, enabled }, callback) => {
+    try {
+      const producers = getMeetingProducers(meetingId);
+      const producerData = producers.get(producerId);
+      console.log(`[mediasoup toggle] producer=${producerId} enabled=${enabled} found=${!!producerData} pausedBefore=${producerData?.producer.paused}`);
+      if (producerData) {
+        // mediasoup server Producer API is pause()/resume() (there is no
+        // enableTrack/disableTrack — calling those threw silently).
+        if (enabled) {
+          await producerData.producer.resume();
+        } else {
+          await producerData.producer.pause();
+        }
+        console.log(`[mediasoup toggle] producer=${producerId} pausedAfter=${producerData.producer.paused}`);
+      }
+      callback?.({});
+    } catch (error) {
+      callback?.({ error: error.message });
+    }
+  });
+
+  const cleanupOwnMedia = () => {
+    const producers = getMeetingProducers(meetingId);
+    for (const [producerId, data] of producers) {
+      if (data.participantId === participantId) {
+        producers.delete(producerId);
+        try { data.producer.close(); } catch (_) { /* already closed */ }
+        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', { producerId });
+      }
+    }
+    const consumers = getMeetingConsumers(meetingId);
+    for (const [consumerId, data] of consumers) {
+      if (data.participantId === participantId) {
+        consumers.delete(consumerId);
+        try { data.consumer.close(); } catch (_) { /* already closed */ }
+      }
+    }
+  };
+
+  socket.on('mediasoup:leave', async (_, callback) => {
+    cleanupOwnMedia();
+    callback?.({});
+  });
+
+  socket.on('disconnect', () => {
+    cleanupOwnMedia();
+    console.log(`Participant ${participantId} disconnected from mediasoup for meeting ${meetingId}`);
   });
 });
 
