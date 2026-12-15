@@ -102,3 +102,6 @@ ehthumbs.db
 
 # Attendance selfies (served only through authenticated API)
 attendance-uploads/
+
+# Uploaded archives must never be committed (build context bloat)
+*.zip
