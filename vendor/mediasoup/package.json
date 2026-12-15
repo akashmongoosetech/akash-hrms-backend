@@ -1,0 +1,49 @@
+{
+	"name": "mediasoup",
+	"version": "3.34.1",
+	"description": "Cutting Edge WebRTC Video Conferencing (vendored patched copy - see README-VENDOR.md)",
+	"license": "ISC",
+	"homepage": "https://mediasoup.org",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/versatica/mediasoup.git"
+	},
+	"main": "node/lib/index.js",
+	"types": "node/lib/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./node/lib/index.d.ts",
+			"default": "./node/lib/index.js"
+		},
+		"./types": {
+			"types": "./node/lib/types.d.ts",
+			"default": "./node/lib/types.js"
+		},
+		"./errors": {
+			"types": "./node/lib/errors.d.ts",
+			"default": "./node/lib/errors.js"
+		},
+		"./ortc": {
+			"types": "./node/lib/ortc.d.ts",
+			"default": "./node/lib/ortc.js"
+		},
+		"./extras": {
+			"types": "./node/lib/extras.d.ts",
+			"default": "./node/lib/extras.js"
+		}
+	},
+	"engines": {
+		"node": ">=22"
+	},
+	"scripts": {
+		"postinstall": "node npm-scripts.mjs postinstall"
+	},
+	"dependencies": {
+		"debug": "^4.4.3",
+		"flatbuffers": "^25.9.23",
+		"h264-profile-level-id": "^2.3.3",
+		"node-fetch": "^3.3.2",
+		"supports-color": "^11.0.0",
+		"tar": "^8.1.4"
+	}
+}

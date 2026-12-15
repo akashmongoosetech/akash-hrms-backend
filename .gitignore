@@ -105,3 +105,6 @@ attendance-uploads/
 
 # Uploaded archives must never be committed (build context bloat)
 *.zip
+
+# Vendored mediasoup worker binary is downloaded at install time
+vendor/mediasoup/worker/
