@@ -12,6 +12,7 @@ const {
   getById,
   getSelfie,
 } = require('../controllers/attendanceController');
+const { getCalendarStatus } = require('../controllers/attendanceStatusController');
 
 const selfieUpload = attendanceUpload.single('selfie');
 
@@ -30,6 +31,7 @@ router.post('/in', authenticate, selfieUpload, punchIn);
 router.post('/out', authenticate, selfieUpload, punchOut);
 
 // Read APIs. Static paths must be declared before '/:id'.
+router.get('/calendar-status', authenticate, getCalendarStatus);
 router.get('/today', authenticate, getToday);
 router.get('/history', authenticate, getHistory);
 router.get('/my-attendance', authenticate, getMyAttendance);

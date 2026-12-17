@@ -35,6 +35,7 @@ const participantIsHostOrCohost = (meeting, userId) => {
   return (meeting.coHosts || []).some(id => id.toString() === userId.toString());
 };
 
+const { buildIceServers } = require('../utils/iceServers');
 const sanitizeInviteeIds = async (ids, hostId) => {
   if (!Array.isArray(ids)) return [];
   const valid = [...new Set(ids.filter(id => mongoose.Types.ObjectId.isValid(String(id))))];
@@ -77,7 +78,8 @@ const createMeeting = async (req, res) => {
       muteOnEntry: settings.muteOnEntry ?? true,
       videoOnEntry: settings.videoOnEntry ?? false,
       recordingEnabled: settings.recordingEnabled ?? false,
-      maxParticipants: settings.maxParticipants ?? 100,
+      maxParticipants: settings.maxParticipants ?? 15,
+      maxVideoPublishers: settings.maxVideoPublishers ?? 4,
     };
 
     const invitedUsers = await sanitizeInviteeIds(participantIds || invitedUsersInput, req.user._id);
@@ -1570,49 +1572,7 @@ const lockMeeting = async (req, res) => {
 
 const getIceServersConfig = async (userId) => {
   try {
-    const crypto = require('crypto');
-    const TURN_CREDENTIAL_TTL_SECONDS = parseInt(process.env.TURN_CREDENTIAL_TTL_SECONDS) || 3600;
-    const DEFAULT_STUN_URLS = process.env.STUN_SERVER_URL
-      ? process.env.STUN_SERVER_URL.split(',').map(u => u.trim()).filter(Boolean)
-      : ['stun:stun.l.google.com:19302'];
-
-    const iceServers = [{ urls: DEFAULT_STUN_URLS }];
-
-    if (process.env.TURN_SERVER_URL) {
-      const turnUrls = process.env.TURN_SERVER_URL.split(',').map(u => u.trim()).filter(Boolean);
-      const username = process.env.TURN_USERNAME;
-      const secret = process.env.TURN_STATIC_AUTH_SECRET;
-
-      if (secret) {
-        const expiry = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECONDS;
-        const turnUsername = `${expiry}:${userId || 'anonymous'}`;
-        const hmac = crypto.createHmac('sha1', secret).update(turnUsername).digest('base64');
-
-        iceServers.push({
-          urls: turnUrls.map(u => u.startsWith('turn:') ? `${u}?transport=udp` : u).concat(
-            turnUrls.map(u => u.startsWith('turn:') ? `${u}?transport=tcp` : u)
-          ).filter(Boolean),
-          username: turnUsername,
-          credential: hmac,
-        });
-      } else if (username && process.env.TURN_CREDENTIAL) {
-        iceServers.push({
-          urls: turnUrls,
-          username,
-          credential: process.env.TURN_CREDENTIAL,
-        });
-      }
-    }
-
-    const hasTurn = iceServers.length > 1;
-    return {
-      iceServers,
-      credentialMode: hasTurn ? (process.env.TURN_STATIC_AUTH_SECRET ? 'hmac' : 'static') : null,
-      ttlSeconds: hasTurn && process.env.TURN_STATIC_AUTH_SECRET ? TURN_CREDENTIAL_TTL_SECONDS : null,
-      expiresAt: hasTurn && process.env.TURN_STATIC_AUTH_SECRET
-        ? new Date(Date.now() + TURN_CREDENTIAL_TTL_SECONDS * 1000).toISOString()
-        : null,
-    };
+    return await buildIceServers(String(userId));
   } catch (error) {
     console.error('Error building ICE servers:', error);
     return {
@@ -1621,7 +1581,7 @@ const getIceServersConfig = async (userId) => {
       ttlSeconds: null,
     };
   }
-  };
+};
 
 const getMeetingHistory = async (req, res) => {
   try {

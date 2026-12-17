@@ -1764,6 +1764,63 @@ io.of('/meeting').on('connection', (socket) => {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // Native WebRTC signaling relay (mesh). The backend never touches media;
+  // it only forwards SDP/ICE signaling between peers in the same meeting room.
+  // ---------------------------------------------------------------------------
+
+  socket.on('webrtc:offer', async (payload = {}) => {
+    const { targetParticipantId, offer } = payload;
+    if (!targetParticipantId || !offer) return;
+    const targetEntry = Array.from(room.participants.entries()).find(
+      ([, p]) => String(p._id) === String(targetParticipantId)
+    );
+    if (!targetEntry) return socket.emit('meeting:error', { code: 'participant_not_found', message: 'Target participant not in room' });
+    io.of('/meeting').to(targetEntry[0]).emit('webrtc:offer', {
+      fromParticipantId: participantId,
+      fromDisplayName: participantData.displayName,
+      offer,
+    });
+  });
+
+  socket.on('webrtc:answer', async (payload = {}) => {
+    const { targetParticipantId, answer } = payload;
+    if (!targetParticipantId || !answer) return;
+    const targetEntry = Array.from(room.participants.entries()).find(
+      ([, p]) => String(p._id) === String(targetParticipantId)
+    );
+    if (!targetEntry) return socket.emit('meeting:error', { code: 'participant_not_found', message: 'Target participant not in room' });
+    io.of('/meeting').to(targetEntry[0]).emit('webrtc:answer', {
+      fromParticipantId: participantId,
+      answer,
+    });
+  });
+
+  socket.on('webrtc:ice-candidate', async (payload = {}) => {
+    const { targetParticipantId, candidate } = payload;
+    if (!targetParticipantId || !candidate) return;
+    const targetEntry = Array.from(room.participants.entries()).find(
+      ([, p]) => String(p._id) === String(targetParticipantId)
+    );
+    if (!targetEntry) return;
+    io.of('/meeting').to(targetEntry[0]).emit('webrtc:ice-candidate', {
+      fromParticipantId: participantId,
+      candidate,
+    });
+  });
+
+  socket.on('webrtc:ice-restart', async (payload = {}) => {
+    const { targetParticipantId } = payload;
+    if (!targetParticipantId) return;
+    const targetEntry = Array.from(room.participants.entries()).find(
+      ([, p]) => String(p._id) === String(targetParticipantId)
+    );
+    if (!targetEntry) return;
+    io.of('/meeting').to(targetEntry[0]).emit('webrtc:ice-restart', {
+      fromParticipantId: participantId,
+    });
+  });
+
   socket.on('disconnect', async () => {
     room.participants.delete(socket.id);
     untrackLiveSocket(participantId, socket.id);
@@ -1785,180 +1842,13 @@ io.of('/meeting').on('connection', (socket) => {
 });
 
 // ---------------------------------------------------------------------------
-// Mediasoup SFU for multi-participant meetings
+// Native WebRTC mesh signaling is handled on the /meeting namespace above.
+// Media (audio/video/screen) flows peer-to-peer via browser WebRTC APIs,
+// with STUN/TURN provided by Coturn (configured via GET /api/meetings/ice-servers).
+// No media server (SFU/MCU) is used.
 // ---------------------------------------------------------------------------
-const mediasoup = require('mediasoup');
-const os = require('os');
-
-// ICE candidate addressing: when listenIp is 0.0.0.0 and announcedIp is
-// unset, mediasoup advertises 0.0.0.0 candidates that browsers cannot route
-// to — media transports then never connect (local preview works, remote
-// participants receive nothing). Default the announced IP to the machine's
-// primary LAN IPv4 (overridable via MEDIASOUP_ANNOUNCED_IP for deployments).
-const getDefaultAnnouncedIp = () => {
-  const ifaces = os.networkInterfaces();
-  for (const list of Object.values(ifaces)) {
-    for (const info of list || []) {
-      if (info.family === 'IPv4' && !info.internal) return info.address;
-    }
-  }
-  return '127.0.0.1';
-};
-const mediasoupListenIp = process.env.MEDIASOUP_LISTEN_IP || '0.0.0.0';
-const mediasoupAnnouncedIp =
-  process.env.MEDIASOUP_ANNOUNCED_IP ||
-  (mediasoupListenIp === '0.0.0.0' ? getDefaultAnnouncedIp() : mediasoupListenIp);
-
-const mediasoupWorkers = new Map();
-const meetingRouters = new Map();
-const meetingProducerTransports = new Map();
-const meetingConsumerTransports = new Map();
-const meetingProducers = new Map();
-const meetingConsumers = new Map();
-
-const createMediasoupWorker = async () => {
-  const worker = await mediasoup.createWorker({
-    logLevel: 'warn',
-    logTags: ['info', 'ice', 'dtls', 'rtp', 'srtp', 'rtcp'],
-    rtcMinPort: process.env.MEDIASOUP_MIN_PORT ? parseInt(process.env.MEDIASOUP_MIN_PORT) : 40000,
-    rtcMaxPort: process.env.MEDIASOUP_MAX_PORT ? parseInt(process.env.MEDIASOUP_MAX_PORT) : 49999,
-  });
-
-  worker.on('died', async () => {
-    console.error('Mediasoup worker died, restarting...');
-    mediasoupWorkers.delete(worker.pid);
-    const replacement = await createMediasoupWorker();
-    mediasoupWorkers.set(replacement.pid, replacement);
-  });
-
-  return worker;
-};
-
-const getOrCreateWorker = async () => {
-  for (const [pid, worker] of mediasoupWorkers) {
-    if (worker && !worker.closed) return worker;
-    mediasoupWorkers.delete(pid);
-  }
-  const worker = await createMediasoupWorker();
-  mediasoupWorkers.set(worker.pid, worker);
-  return worker;
-};
-
-const getOrCreateRouter = async (meetingId) => {
-  const existing = meetingRouters.get(meetingId);
-  if (existing && !existing.closed) {
-    return existing;
-  }
-  if (existing) meetingRouters.delete(meetingId);
-
-  const worker = await getOrCreateWorker();
-  const router = await worker.createRouter({
-    mediaCodecs: [
-      {
-        kind: 'audio',
-        mimeType: 'audio/opus',
-        clockRate: 48000,
-        channels: 2,
-      },
-      {
-        kind: 'video',
-        mimeType: 'video/VP8',
-        clockRate: 90000,
-        parameters: {
-          'x-google-start-bitrate': 1000,
-        },
-      },
-      {
-        kind: 'video',
-        mimeType: 'video/VP9',
-        clockRate: 90000,
-        parameters: {
-          'profile-id': 2,
-          'x-google-start-bitrate': 1000,
-        },
-      },
-      {
-        kind: 'video',
-        mimeType: 'video/h264',
-        clockRate: 90000,
-        parameters: {
-          'packetization-mode': 1,
-          'profile-level-id': '42e01f',
-          'level-asymmetry-allowed': 1,
-          'x-google-start-bitrate': 1000,
-        },
-      },
-    ],
-  });
-
-  meetingRouters.set(meetingId, router);
-  return router;
-};
-
-const getMeetingProducerTransports = (meetingId) => {
-  if (!meetingProducerTransports.has(meetingId)) {
-    meetingProducerTransports.set(meetingId, new Map());
-  }
-  return meetingProducerTransports.get(meetingId);
-};
-
-const getMeetingConsumerTransports = (meetingId) => {
-  if (!meetingConsumerTransports.has(meetingId)) {
-    meetingConsumerTransports.set(meetingId, new Map());
-  }
-  return meetingConsumerTransports.get(meetingId);
-};
-
-const getMeetingProducers = (meetingId) => {
-  if (!meetingProducers.has(meetingId)) {
-    meetingProducers.set(meetingId, new Map());
-  }
-  return meetingProducers.get(meetingId);
-};
-
-const getMeetingConsumers = (meetingId) => {
-  if (!meetingConsumers.has(meetingId)) {
-    meetingConsumers.set(meetingId, new Map());
-  }
-  return meetingConsumers.get(meetingId);
-};
-
-const cleanupMeeting = (meetingId) => {
-  const router = meetingRouters.get(meetingId);
-  if (router) {
-    router.close();
-    meetingRouters.delete(meetingId);
-  }
-
-  const producerTransports = meetingProducerTransports.get(meetingId);
-  if (producerTransports) {
-    for (const [, transport] of producerTransports) {
-      transport.close();
-    }
-    meetingProducerTransports.delete(meetingId);
-  }
-
-  const consumerTransports = meetingConsumerTransports.get(meetingId);
-  if (consumerTransports) {
-    for (const [, transport] of consumerTransports) {
-      transport.close();
-    }
-    meetingConsumerTransports.delete(meetingId);
-  }
-
-  const producers = meetingProducers.get(meetingId);
-  if (producers) {
-    meetingProducers.delete(meetingId);
-  }
-
-  const consumers = meetingConsumers.get(meetingId);
-  if (consumers) {
-    meetingConsumers.delete(meetingId);
-  }
-};
 
 const verifyMeetingParticipant = async (meetingId, participantToken, participantId) => {
-  const MeetingParticipant = require('./models/MeetingParticipant');
   const participant = await MeetingParticipant.findById(participantId).select('+participantTokenHash');
   if (!participant || !participant.verifyParticipantToken(participantToken)) {
     return { valid: false, reason: 'Invalid participant token' };
@@ -1975,338 +1865,8 @@ const verifyMeetingParticipant = async (meetingId, participantToken, participant
   return { valid: true, participant };
 };
 
-// Mediasoup Socket.IO namespace
-io.of('/mediasoup').use(async (socket, next) => {
-  try {
-    const { meetingId, participantToken, participantId } = socket.handshake.auth;
-    console.log(`[mediasoup auth] attempt meeting=${meetingId} participant=${participantId} transport=${socket.handshake.query?.transport || 'websocket'}`);
-    if (!meetingId || !participantToken || !participantId) {
-      return next(new Error('Missing meeting credentials'));
-    }
-
-    const result = await verifyMeetingParticipant(meetingId, participantToken, participantId);
-    if (!result.valid) {
-      console.error(`[mediasoup auth] rejected meeting=${meetingId} participant=${participantId}: ${result.reason}`);
-      return next(new Error(result.reason));
-    }
-    console.log(`[mediasoup auth] ok meeting=${meetingId} participant=${participantId}`);
-
-    socket.meetingId = meetingId;
-    socket.participantId = participantId;
-    socket.participantToken = participantToken;
-    next();
-  } catch (error) {
-    console.error('[mediasoup auth] failed:', error.message);
-    next(new Error('Authentication failed'));
-  }
-});
-
-io.of('/mediasoup').on('connection', (socket) => {
-  const { meetingId, participantId, participantToken } = socket;
-
-  console.log(`Participant ${participantId} connected to mediasoup for meeting ${meetingId}`);
-
-  socket.join(`mediasoup:${meetingId}`);
-
-  socket.on('mediasoup:getRouterRtpCapabilities', async (_, callback) => {
-    try {
-      const router = await Promise.race([
-        getOrCreateRouter(meetingId),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out creating mediasoup router')), 8000)),
-      ]);
-      callback?.({ rtpCapabilities: router.rtpCapabilities });
-    } catch (error) {
-      console.error(`mediasoup:getRouterRtpCapabilities failed for meeting ${meetingId}:`, error.message);
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:createProducerTransport', async (_, callback) => {
-    try {
-      const router = await getOrCreateRouter(meetingId);
-      const transport = await router.createWebRtcTransport({
-        listenIps: [
-          {
-            ip: mediasoupListenIp,
-            announcedIp: mediasoupAnnouncedIp,
-          },
-        ],
-        enableUdp: true,
-        enableTcp: true,
-        preferUdp: true,
-        initialAvailableOutgoingBitrate: 1000000,
-      });
-
-      const producerTransports = getMeetingProducerTransports(meetingId);
-      producerTransports.set(transport.id, transport);
-
-      transport.on('dtlsstatechange', (dtlsState) => {
-        if (dtlsState === 'closed') {
-          producerTransports.delete(transport.id);
-        }
-      });
-
-      callback?.({
-        id: transport.id,
-        iceParameters: transport.iceParameters,
-        iceCandidates: transport.iceCandidates,
-        dtlsParameters: transport.dtlsParameters,
-      });
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:connectProducerTransport', async ({ transportId, dtlsParameters }, callback) => {
-    try {
-      const producerTransports = getMeetingProducerTransports(meetingId);
-      const transport = producerTransports.get(transportId);
-      if (!transport) {
-        return callback?.({ error: 'Transport not found' });
-      }
-      await transport.connect({ dtlsParameters });
-      callback?.({});
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:produce', async ({ transportId, kind, rtpParameters, appData }, callback) => {
-    try {
-      const producerTransports = getMeetingProducerTransports(meetingId);
-      const transport = producerTransports.get(transportId);
-      if (!transport) {
-        return callback?.({ error: 'Transport not found' });
-      }
-
-      const router = await getOrCreateRouter(meetingId);
-      void router;
-      const producer = await transport.produce({
-        kind,
-        rtpParameters,
-        appData: { ...appData, participantId },
-      });
-
-      const producers = getMeetingProducers(meetingId);
-      producers.set(producer.id, { producer, participantId, kind, appData });
-
-      // Notify other participants
-      socket.to(`mediasoup:${meetingId}`).emit('mediasoup:newProducer', {
-        producerId: producer.id,
-        kind,
-        rtpCapabilities: router.rtpCapabilities,
-        participantId,
-        appData,
-      });
-
-      producer.on('transportclose', () => {
-        producers.delete(producer.id);
-        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', {
-          producerId: producer.id,
-        });
-      });
-
-      callback?.({ producerId: producer.id });
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:createConsumerTransport', async (_, callback) => {
-    try {
-      const router = await getOrCreateRouter(meetingId);
-      const transport = await router.createWebRtcTransport({
-        listenIps: [
-          {
-            ip: mediasoupListenIp,
-            announcedIp: mediasoupAnnouncedIp,
-          },
-        ],
-        enableUdp: true,
-        enableTcp: true,
-        preferUdp: true,
-        initialAvailableOutgoingBitrate: 1000000,
-      });
-
-      const consumerTransports = getMeetingConsumerTransports(meetingId);
-      consumerTransports.set(transport.id, transport);
-
-      transport.on('dtlsstatechange', (dtlsState) => {
-        if (dtlsState === 'closed') {
-          consumerTransports.delete(transport.id);
-        }
-      });
-
-      callback?.({
-        id: transport.id,
-        iceParameters: transport.iceParameters,
-        iceCandidates: transport.iceCandidates,
-        dtlsParameters: transport.dtlsParameters,
-      });
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:connectConsumerTransport', async ({ transportId, dtlsParameters }, callback) => {
-    try {
-      const consumerTransports = getMeetingConsumerTransports(meetingId);
-      const transport = consumerTransports.get(transportId);
-      if (!transport) {
-        return callback?.({ error: 'Transport not found' });
-      }
-      await transport.connect({ dtlsParameters });
-      callback?.({});
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:consume', async ({ transportId, producerId, rtpCapabilities }, callback) => {
-    try {
-      const consumerTransports = getMeetingConsumerTransports(meetingId);
-      const transport = consumerTransports.get(transportId);
-      if (!transport) {
-        return callback?.({ error: 'Transport not found' });
-      }
-
-      const router = meetingRouters.get(meetingId);
-      if (!router.canConsume({ producerId, rtpCapabilities })) {
-        return callback?.({ error: 'Cannot consume' });
-      }
-
-      const producers = getMeetingProducers(meetingId);
-      const producerData = producers.get(producerId);
-      if (!producerData) {
-        return callback?.({ error: 'Producer not found' });
-      }
-
-      const consumer = await transport.consume({
-        producerId,
-        rtpCapabilities,
-        paused: true,
-      });
-
-      const consumers = getMeetingConsumers(meetingId);
-      consumers.set(consumer.id, { consumer, participantId, producerId });
-
-      consumer.on('transportclose', () => {
-        consumers.delete(consumer.id);
-      });
-
-      callback?.({
-        id: consumer.id,
-        producerId,
-        kind: consumer.kind,
-        rtpParameters: consumer.rtpParameters,
-        type: consumer.type,
-        producerPaused: typeof consumer.producerPaused === 'function' ? consumer.producerPaused() : !!consumer.producerPaused,
-      });
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:resumeConsumer', async ({ consumerId }, callback) => {
-    try {
-      const consumers = getMeetingConsumers(meetingId);
-      const consumerData = consumers.get(consumerId);
-      if (!consumerData) {
-        return callback?.({ error: 'Consumer not found' });
-      }
-      await consumerData.consumer.resume();
-      callback?.({});
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:getProducers', async (_, callback) => {
-    try {
-      const producers = getMeetingProducers(meetingId);
-      const producerList = [];
-      for (const [, data] of producers) {
-        producerList.push({
-          id: data.producer.id,
-          kind: data.kind,
-          rtpCapabilities: meetingRouters.get(meetingId)?.rtpCapabilities || null,
-          participantId: data.participantId,
-          appData: data.appData,
-        });
-      }
-      callback?.({ producers: producerList });
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:closeProducer', async ({ producerId }, callback) => {
-    try {
-      const producers = getMeetingProducers(meetingId);
-      const producerData = producers.get(producerId);
-      if (producerData) {
-        producerData.producer.close();
-        producers.delete(producerId);
-
-        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', {
-          producerId,
-        });
-      }
-      callback?.({});
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  socket.on('mediasoup:toggleProducer', async ({ producerId, enabled }, callback) => {
-    try {
-      const producers = getMeetingProducers(meetingId);
-      const producerData = producers.get(producerId);
-      console.log(`[mediasoup toggle] producer=${producerId} enabled=${enabled} found=${!!producerData} pausedBefore=${producerData?.producer.paused}`);
-      if (producerData) {
-        // mediasoup server Producer API is pause()/resume() (there is no
-        // enableTrack/disableTrack — calling those threw silently).
-        if (enabled) {
-          await producerData.producer.resume();
-        } else {
-          await producerData.producer.pause();
-        }
-        console.log(`[mediasoup toggle] producer=${producerId} pausedAfter=${producerData.producer.paused}`);
-      }
-      callback?.({});
-    } catch (error) {
-      callback?.({ error: error.message });
-    }
-  });
-
-  const cleanupOwnMedia = () => {
-    const producers = getMeetingProducers(meetingId);
-    for (const [producerId, data] of producers) {
-      if (data.participantId === participantId) {
-        producers.delete(producerId);
-        try { data.producer.close(); } catch (_) { /* already closed */ }
-        socket.to(`mediasoup:${meetingId}`).emit('mediasoup:producerClosed', { producerId });
-      }
-    }
-    const consumers = getMeetingConsumers(meetingId);
-    for (const [consumerId, data] of consumers) {
-      if (data.participantId === participantId) {
-        consumers.delete(consumerId);
-        try { data.consumer.close(); } catch (_) { /* already closed */ }
-      }
-    }
-  };
-
-  socket.on('mediasoup:leave', async (_, callback) => {
-    cleanupOwnMedia();
-    callback?.({});
-  });
-
-  socket.on('disconnect', () => {
-    cleanupOwnMedia();
-    console.log(`Participant ${participantId} disconnected from mediasoup for meeting ${meetingId}`);
-  });
-});
+// Native WebRTC mesh signaling is handled on the /meeting namespace.
+// No separate /mediasoup namespace or SFU is used.
 
 // Reap sockets that stopped heartbeating (e.g. a laptop that went to sleep
 // without a clean disconnect). Runs often enough that stale "viewing" state can

@@ -20,7 +20,6 @@
     "handlebars": "^4.7.8",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.0",
-    "mediasoup": "file:./vendor/mediasoup",
     "mongoose": "^7.0.0",
     "multer": "^2.0.2",
     "multer-storage-cloudinary": "^4.0.0",
@@ -31,10 +30,5 @@
   },
   "devDependencies": {
     "nodemon": "^3.1.10"
-  },
-  "allowScripts": {
-    "core-js@3.47.0": true,
-    "mediasoup@3.34.1": true,
-    "file:../vendor/mediasoup": true
   }
 }

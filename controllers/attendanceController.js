@@ -9,6 +9,12 @@ const TrackingSession = require('../models/TrackingSession');
 const attendanceUpload = require('../middleware/attendanceUpload');
 const trackingService = require('../services/trackingService');
 const { withTransaction } = require('../utils/transactions');
+const {
+  getAttendanceStatuses,
+  parseDateKey,
+  addDaysToKey,
+  dateKeyInTz,
+} = require('../services/attendanceStatusService');
 
 // Check if MongoDB supports transactions (replica set)
 const supportsTransactions = () => {
@@ -608,13 +614,19 @@ const getHistory = async (req, res, next) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const skip = (page - 1) * limit;
 
-    const query = {};
     const privileged = isPrivileged(req.user);
+    const includeAbsent = req.query.includeAbsent === 'true' || req.query.includeAbsent === '1';
+    const absentOnly = req.query.status === 'absent';
+
+    const query = {};
+    let scopeEmployeeIds = null;
 
     if (!privileged) {
       query.employeeId = req.user._id;
+      scopeEmployeeIds = [String(req.user._id)];
     } else if (req.query.employeeId && mongoose.Types.ObjectId.isValid(req.query.employeeId)) {
       query.employeeId = req.query.employeeId;
+      scopeEmployeeIds = [String(req.query.employeeId)];
     }
 
     if (req.query.status && ['punched-in', 'punched-out'].includes(req.query.status)) {
@@ -650,23 +662,118 @@ const getHistory = async (req, res, next) => {
       if (query.employeeId) {
         query.$and = [{ employeeId: query.employeeId }, { employeeId: { $in: ids } }];
         delete query.employeeId;
+        scopeEmployeeIds = scopeEmployeeIds.filter((id) => ids.map(String).includes(id));
       } else {
         query.employeeId = { $in: ids };
+        scopeEmployeeIds = ids.map(String);
       }
     }
 
-    const [total, records] = await Promise.all([
-      Attendance.countDocuments(query),
-      Attendance.find(query)
-        .populate('employeeId', 'firstName lastName email photo')
-        .sort({ punchInTime: -1 })
-        .skip(skip)
-        .limit(limit),
-    ]);
+    let records = [];
+    let total = 0;
+
+    if (!absentOnly) {
+      [total, records] = await Promise.all([
+        Attendance.countDocuments(query),
+        Attendance.find(query)
+          .populate('employeeId', 'firstName lastName email photo')
+          .sort({ punchInTime: -1 })
+          .skip(includeAbsent ? 0 : skip)
+          .limit(includeAbsent ? 10000 : limit),
+      ]);
+    }
+
+    let serialized = records.map(serialize);
+
+    // Merge derived Z (absent) days when requested. These are computed from the
+    // centralized status service and never persisted as duplicate records.
+    if (includeAbsent && !['punched-in', 'punched-out'].includes(req.query.status)) {
+      const todayKey = dateKeyInTz(new Date());
+      let fromKey = parseDateKey(req.query.fromDate);
+      let toKey = parseDateKey(req.query.toDate);
+      if (!fromKey && !toKey) {
+        toKey = todayKey;
+        fromKey = addDaysToKey(todayKey, -29);
+      } else {
+        if (!fromKey) fromKey = toKey;
+        if (!toKey) toKey = todayKey;
+      }
+      if (fromKey > toKey) {
+        const swap = fromKey;
+        fromKey = toKey;
+        toKey = swap;
+      }
+
+      if (scopeEmployeeIds === null) {
+        const users = await User.find({ status: { $ne: 'Deleted' } }).select('_id').limit(200).lean();
+        scopeEmployeeIds = users.map((user) => String(user._id));
+      }
+
+      if (scopeEmployeeIds.length) {
+        const statusResult = await getAttendanceStatuses({
+          employeeIds: scopeEmployeeIds,
+          fromDate: fromKey,
+          toDate: toKey,
+        });
+        const empById = {};
+        (statusResult.employees || []).forEach((employee) => {
+          empById[employee._id] = employee;
+        });
+
+        const absentRecords = [];
+        Object.keys(statusResult.days || {}).forEach((dateKey) => {
+          const byEmployee = statusResult.days[dateKey] || {};
+          Object.keys(byEmployee).forEach((empId) => {
+            const entry = byEmployee[empId];
+            if (!entry || entry.status !== 'Z') return;
+            const emp = empById[empId] || {};
+            absentRecords.push({
+              id: `absent:${empId}:${dateKey}`,
+              employeeId: empId,
+              employee: emp._id
+                ? {
+                    _id: emp._id,
+                    id: emp._id,
+                    firstName: emp.firstName,
+                    lastName: emp.lastName,
+                    email: emp.email,
+                    photo: emp.photo || null,
+                  }
+                : undefined,
+              date: `${dateKey}T00:00:00.000Z`,
+              dateKey,
+              status: 'absent',
+              attendanceStatus: 'Z',
+              isDerived: true,
+              punchInTime: null,
+              punchOutTime: null,
+              totalWorkingMinutes: 0,
+              totalWorkingHours: '00:00',
+              punchIn: null,
+              punchOut: null,
+              verificationStatus: 'derived',
+              autoPunchOut: false,
+              deviceInfo: {},
+            });
+          });
+        });
+        serialized = serialized.concat(absentRecords);
+      }
+    }
+
+    if (includeAbsent) {
+      serialized.sort((a, b) => {
+        const ta = new Date(a.punchInTime || a.date).getTime();
+        const tb = new Date(b.punchInTime || b.date).getTime();
+        return tb - ta;
+      });
+      total = serialized.length;
+      serialized = serialized.slice(skip, skip + limit);
+    }
 
     return res.json({
       success: true,
-      records: records.map(serialize),
+      records: serialized,
       pagination: {
         currentPage: page,
         totalPages: Math.max(1, Math.ceil(total / limit)),
